@@ -4,6 +4,7 @@ export interface DashboardSessionStatus {
   hasEnvPasscode: boolean;
   email: string | null;
   remember: boolean;
+  sessionToken?: string;
 }
 
 export class DashboardAuthError extends Error {
@@ -18,6 +19,18 @@ export class DashboardAuthError extends Error {
   }
 }
 
+// Mantém o token apenas em memória JS para suportar iframes/ambientes sem cookie,
+// sem jamais gravar credenciais em localStorage ou sessionStorage.
+let inMemorySessionToken: string | null = null;
+
+export function getInMemorySessionToken(): string | null {
+  return inMemorySessionToken;
+}
+
+export function clearInMemorySessionToken(): void {
+  inMemorySessionToken = null;
+}
+
 async function parseAuthResponse(res: Response): Promise<DashboardSessionStatus> {
   let payload: Record<string, unknown> = {};
   try {
@@ -27,6 +40,9 @@ async function parseAuthResponse(res: Response): Promise<DashboardSessionStatus>
   }
 
   if (!res.ok) {
+    if (res.status === 401) {
+      inMemorySessionToken = null;
+    }
     const code = typeof payload.code === 'string' ? payload.code : 'AUTH_ERROR';
     const message =
       typeof payload.message === 'string'
@@ -35,20 +51,37 @@ async function parseAuthResponse(res: Response): Promise<DashboardSessionStatus>
     throw new DashboardAuthError(code, res.status, message);
   }
 
+  const token =
+    typeof payload.sessionToken === 'string' && payload.sessionToken.trim()
+      ? payload.sessionToken.trim()
+      : null;
+
+  if (payload.authenticated && token) {
+    inMemorySessionToken = token;
+  } else if (!payload.authenticated) {
+    inMemorySessionToken = null;
+  }
+
   return {
     authenticated: Boolean(payload.authenticated),
     needsSetup: Boolean(payload.needsSetup),
     hasEnvPasscode: Boolean(payload.hasEnvPasscode),
     email: typeof payload.email === 'string' ? payload.email : null,
     remember: Boolean(payload.remember),
+    ...(token ? { sessionToken: token } : {}),
   };
 }
 
 export async function fetchDashboardSession(): Promise<DashboardSessionStatus> {
+  const headers: Record<string, string> = {};
+  if (inMemorySessionToken) {
+    headers.Authorization = `Bearer ${inMemorySessionToken}`;
+  }
   const res = await fetch('/api/auth/session', {
     method: 'GET',
     credentials: 'include',
     cache: 'no-store',
+    headers,
   });
   return parseAuthResponse(res);
 }
@@ -88,11 +121,19 @@ export async function loginDashboard(params: {
 }
 
 export async function logoutDashboard(): Promise<void> {
-  await fetch('/api/auth/logout', {
-    method: 'POST',
-    credentials: 'include',
-    headers: {
-      'X-Requested-With': 'XMLHttpRequest',
-    },
-  });
+  const headers: Record<string, string> = {
+    'X-Requested-With': 'XMLHttpRequest',
+  };
+  if (inMemorySessionToken) {
+    headers.Authorization = `Bearer ${inMemorySessionToken}`;
+  }
+  try {
+    await fetch('/api/auth/logout', {
+      method: 'POST',
+      credentials: 'include',
+      headers,
+    });
+  } finally {
+    inMemorySessionToken = null;
+  }
 }

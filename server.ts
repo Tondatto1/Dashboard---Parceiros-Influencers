@@ -35,6 +35,16 @@ const IS_PRODUCTION = process.env.NODE_ENV === 'production';
 async function startServer() {
   const app = express();
   app.set('trust proxy', 1);
+  app.disable('x-powered-by');
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'same-origin');
+    next();
+  });
+  app.use('/api', (_req, res, next) => {
+    res.setHeader('Cache-Control', 'no-store');
+    next();
+  });
   app.use(express.json({ limit: '64kb' }));
 
   const authStore = createAuthGateStore();
@@ -42,20 +52,39 @@ async function startServer() {
 
   const readSessionFromRequest = (
     req: express.Request,
-  ): DashboardSessionPayload | null => {
+  ): { session: DashboardSessionPayload | null; viaBearer: boolean } => {
+    const authHeader = req.headers.authorization;
+    if (authHeader && authHeader.toLowerCase().startsWith('bearer ')) {
+      const bearerToken = authHeader.slice(7).trim();
+      const verified = verifySessionToken(bearerToken, signingKey, authStore);
+      if (verified) {
+        return { session: verified, viaBearer: true };
+      }
+    }
     const token = extractRequestSessionToken({
       cookie: req.headers.cookie,
       authorization: req.headers.authorization,
     });
-    return verifySessionToken(token, signingKey, authStore);
+    return {
+      session: verifySessionToken(token, signingKey, authStore),
+      viaBearer: false,
+    };
   };
 
   const enforceCsrf: express.RequestHandler = (req, res, next) => {
+    // Requisições autenticadas explicitamente via Bearer token em memória não sofrem CSRF de cookie
+    const { viaBearer } = readSessionFromRequest(req);
+    if (viaBearer) {
+      next();
+      return;
+    }
+
     const ok = verifySameOriginMutation({
       origin: req.get('origin'),
       host: req.get('host'),
       xForwardedHost: req.get('x-forwarded-host'),
       xRequestedWith: req.get('x-requested-with'),
+      appUrl: process.env.APP_URL,
     });
     if (!ok) {
       res.status(403).json({
@@ -68,7 +97,7 @@ async function startServer() {
   };
 
   const requireDashboardSession: express.RequestHandler = (req, res, next) => {
-    const session = readSessionFromRequest(req);
+    const { session } = readSessionFromRequest(req);
     if (!session) {
       res.status(401).json({
         code: 'UNAUTHORIZED',
@@ -85,14 +114,21 @@ async function startServer() {
 
   app.get('/api/auth/session', (req, res) => {
     const gate = resolveAuthGateStatus(process.env, authStore);
-    const session = readSessionFromRequest(req);
-    res.setHeader('Cache-Control', 'no-store');
+    const { session } = readSessionFromRequest(req);
+    const rawToken = session
+      ? extractRequestSessionToken({
+          cookie: req.headers.cookie,
+          authorization: req.headers.authorization,
+        })
+      : null;
+
     res.json({
       authenticated: Boolean(session),
       needsSetup: gate.needsSetup,
       hasEnvPasscode: gate.hasEnvPasscode,
       email: session?.email ?? null,
       remember: session?.remember ?? false,
+      ...(session && rawToken ? { sessionToken: rawToken } : {}),
     });
   });
 
@@ -135,12 +171,12 @@ async function startServer() {
       signingKey,
     );
     res.setHeader('Set-Cookie', buildSessionCookieHeader(token, shouldRemember));
-    res.setHeader('Cache-Control', 'no-store');
     res.json({
       authenticated: true,
       needsSetup: false,
       email: claim.email,
       remember: shouldRemember,
+      sessionToken: token,
     });
   });
 
@@ -164,7 +200,12 @@ async function startServer() {
     if (!result.ok) {
       recordFailedAttempt(authStore, clientKey);
       res.status(result.status).json({
-        code: result.status === 401 ? 'INVALID_CREDENTIALS' : 'LOGIN_ERROR',
+        code:
+          result.status === 409
+            ? 'NEEDS_SETUP'
+            : result.status === 401
+              ? 'INVALID_CREDENTIALS'
+              : 'LOGIN_ERROR',
         message: result.message,
       });
       return;
@@ -177,22 +218,21 @@ async function startServer() {
       signingKey,
     );
     res.setHeader('Set-Cookie', buildSessionCookieHeader(token, shouldRemember));
-    res.setHeader('Cache-Control', 'no-store');
     res.json({
       authenticated: true,
       needsSetup: false,
       email: result.email,
       remember: shouldRemember,
+      sessionToken: token,
     });
   });
 
   app.post('/api/auth/logout', enforceCsrf, (req, res) => {
-    const session = readSessionFromRequest(req);
+    const { session } = readSessionFromRequest(req);
     if (session) {
       authStore.revokedSessionIds.add(session.sid);
     }
     res.setHeader('Set-Cookie', buildClearSessionCookieHeader());
-    res.setHeader('Cache-Control', 'no-store');
     res.json({ authenticated: false });
   });
 

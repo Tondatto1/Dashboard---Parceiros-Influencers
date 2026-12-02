@@ -177,8 +177,13 @@ export function verifyLoginAttempt(
     }
   }
 
+  const envPasscode = getEnvPasscode(env);
   const allowedEmail = getEnvAllowedEmail(env);
-  if (allowedEmail && (!normalizedEmail || !verifyConstantTimeStrings(normalizedEmail, allowedEmail))) {
+  const expectedEmail = allowedEmail ?? (!envPasscode ? store.claimedEmail : null);
+  if (
+    expectedEmail &&
+    (!normalizedEmail || !verifyConstantTimeStrings(normalizedEmail, expectedEmail))
+  ) {
     return {
       ok: false,
       status: 401,
@@ -186,7 +191,6 @@ export function verifyLoginAttempt(
     };
   }
 
-  const envPasscode = getEnvPasscode(env);
   const passwordValid = envPasscode
     ? verifyConstantTimeStrings(passcode, envPasscode)
     : store.claimedPasscodeHash
@@ -377,34 +381,63 @@ export function extractRequestSessionToken(headers: {
   return null;
 }
 
+function isLoopbackHost(host: string): boolean {
+  const bare = host.split(':')[0]?.toLowerCase() ?? '';
+  return bare === 'localhost' || bare === '127.0.0.1' || bare === '[::1]';
+}
+
+function isCloudRunPreviewHost(host: string): boolean {
+  const bare = host.split(':')[0]?.toLowerCase() ?? '';
+  return bare.endsWith('.run.app') && bare.length > '.run.app'.length;
+}
+
 export function verifySameOriginMutation(headers: {
   origin?: string;
   host?: string;
   xForwardedHost?: string;
   xRequestedWith?: string;
+  appUrl?: string;
 }): boolean {
   const expectedHostRaw = (headers.xForwardedHost || headers.host || '')
     .split(',')[0]
     ?.trim()
     .toLowerCase();
 
-  let originMatchesHost = false;
-  if (headers.origin) {
+  let appUrlHost = '';
+  if (headers.appUrl) {
     try {
-      const originHost = new URL(headers.origin).host.toLowerCase();
-      if (!expectedHostRaw || originHost !== expectedHostRaw) {
-        return false;
-      }
-      originMatchesHost = true;
+      appUrlHost = new URL(headers.appUrl).host.toLowerCase();
     } catch {
-      return false;
+      appUrlHost = '';
     }
   }
 
   const hasCustomHeader =
     (headers.xRequestedWith ?? '').toLowerCase() === 'xmlhttprequest';
 
-  return originMatchesHost || hasCustomHeader;
+  let originMatchesTrustedHost = false;
+  if (headers.origin) {
+    try {
+      const parsedOrigin = new URL(headers.origin);
+      const originHost = parsedOrigin.host.toLowerCase();
+      const isDirectMatch = Boolean(expectedHostRaw && originHost === expectedHostRaw);
+      const isAppUrlMatch = Boolean(appUrlHost && originHost === appUrlHost);
+      const isProxiedPreviewMatch =
+        hasCustomHeader &&
+        parsedOrigin.protocol === 'https:' &&
+        Boolean(expectedHostRaw && isLoopbackHost(expectedHostRaw)) &&
+        isCloudRunPreviewHost(originHost);
+
+      if (!isDirectMatch && !isAppUrlMatch && !isProxiedPreviewMatch) {
+        return false;
+      }
+      originMatchesTrustedHost = true;
+    } catch {
+      return false;
+    }
+  }
+
+  return originMatchesTrustedHost || hasCustomHeader;
 }
 
 const RATE_LIMIT_WINDOW_MS = 5 * 60 * 1000;

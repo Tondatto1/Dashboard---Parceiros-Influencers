@@ -4,6 +4,10 @@ import type {
   PainelSummaryRow,
   SpreadsheetSyncResult,
 } from '../types/commercial';
+import {
+  clearInMemorySessionToken,
+  getInMemorySessionToken,
+} from './dashboardAuth';
 
 export type ApiErrorCode =
   | 'NOT_CONFIGURED'
@@ -118,6 +122,10 @@ async function handleApiResponse(res: Response): Promise<BackendSyncResponse> {
   const code: ApiErrorCode =
     res.status === 401 ? 'UNAUTHORIZED' : (payload.code ?? 'UNKNOWN');
 
+  if (code === 'UNAUTHORIZED') {
+    clearInMemorySessionToken();
+  }
+
   throw new SheetsProxyError(
     code,
     payload.message || `Falha ao comunicar com o servidor (${res.status}).`,
@@ -131,12 +139,19 @@ async function handleApiResponse(res: Response): Promise<BackendSyncResponse> {
 }
 
 export async function fetchBackendSheetsData(): Promise<BackendSyncResponse> {
+  const headers: Record<string, string> = {};
+  const token = getInMemorySessionToken();
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
+
   let res: Response;
   try {
     res = await fetch('/api/sheets/data', {
       method: 'GET',
       credentials: 'include',
       cache: 'no-store',
+      headers,
     });
   } catch {
     throw new SheetsProxyError(
@@ -153,6 +168,15 @@ export async function updateBackendAppointment(
   status: MeetingStatus,
   sale: boolean,
 ): Promise<SpreadsheetSyncResult> {
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    'X-Requested-With': 'XMLHttpRequest',
+  };
+  const token = getInMemorySessionToken();
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
+
   let res: Response;
   try {
     res = await fetch(
@@ -160,10 +184,7 @@ export async function updateBackendAppointment(
       {
         method: 'PATCH',
         credentials: 'include',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Requested-With': 'XMLHttpRequest',
-        },
+        headers,
         body: JSON.stringify({ status, sale }),
       },
     );

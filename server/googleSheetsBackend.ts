@@ -183,6 +183,30 @@ async function callAppsScript(
     );
   }
 
+  const finalUrl = res.url || config.webAppUrl;
+  let finalHost = '';
+  try {
+    finalHost = new URL(finalUrl).hostname.toLowerCase();
+  } catch {
+    finalHost = '';
+  }
+
+  if (finalHost === 'accounts.google.com') {
+    throw new BackendSheetsError(
+      'FORBIDDEN',
+      403,
+      'O Web App do Apps Script solicitou login do Google. Na implantação, defina "Quem pode acessar" como "Qualquer pessoa".',
+    );
+  }
+
+  if (!ALLOWED_APPS_SCRIPT_HOSTS.has(finalHost)) {
+    throw new BackendSheetsError(
+      'FORBIDDEN',
+      403,
+      'Redirecionamento inesperado ao conectar ao Web App do Apps Script.',
+    );
+  }
+
   if (!res.ok) {
     if (res.status === 429) {
       throw new BackendSheetsError(
@@ -206,6 +230,15 @@ async function callAppsScript(
       'UNKNOWN',
       502,
       `Erro ao comunicar com o Apps Script (código ${res.status}).`,
+    );
+  }
+
+  const contentType = (res.headers.get('content-type') ?? '').toLowerCase();
+  if (contentType.includes('text/html')) {
+    throw new BackendSheetsError(
+      'FORBIDDEN',
+      403,
+      'O Apps Script retornou uma página HTML em vez de JSON. Verifique se a implantação está publicada como "App da Web" com acesso para "Qualquer pessoa".',
     );
   }
 

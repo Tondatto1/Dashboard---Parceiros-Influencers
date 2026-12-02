@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AlertCircle, ArrowRight, X } from 'lucide-react';
 import {
+  DashboardAuthError,
   fetchDashboardSession,
   loginDashboard,
   logoutDashboard,
@@ -263,6 +264,14 @@ export default function App() {
       setDashboardEmail(session.email);
       setDashboardAuthPhase('authenticated');
     } catch (err) {
+      if (err instanceof DashboardAuthError && err.status === 409) {
+        try {
+          const latest = await fetchDashboardSession();
+          setNeedsPasscodeSetup(latest.needsSetup);
+        } catch {
+          setNeedsPasscodeSetup(true);
+        }
+      }
       setLoginError(
         err instanceof Error
           ? err.message
@@ -286,6 +295,14 @@ export default function App() {
       setDashboardEmail(session.email);
       setDashboardAuthPhase('authenticated');
     } catch (err) {
+      if (err instanceof DashboardAuthError && err.status === 409) {
+        try {
+          const latest = await fetchDashboardSession();
+          setNeedsPasscodeSetup(latest.needsSetup);
+        } catch {
+          setNeedsPasscodeSetup(false);
+        }
+      }
       setLoginError(
         err instanceof Error
           ? err.message

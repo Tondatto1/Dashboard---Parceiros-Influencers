@@ -49,6 +49,14 @@ test('first-run setup claims hashed passcode atomically and locks afterward', ()
   const badLogin = verifyLoginAttempt({}, store, 'WrongPassword');
   assert.equal(badLogin.ok, false);
 
+  const badEmailLogin = verifyLoginAttempt(
+    {},
+    store,
+    'CustomPass#2027',
+    'outro@agrovendedor.com.br',
+  );
+  assert.equal(badEmailLogin.ok, false);
+
   const okLogin = verifyLoginAttempt(
     {},
     store,
@@ -117,6 +125,23 @@ test('verifySameOriginMutation blocks mismatched origins and missing headers', (
   assert.equal(
     verifySameOriginMutation({
       host: 'localhost:3000',
+      xRequestedWith: 'XMLHttpRequest',
+    }),
+    true,
+  );
+  assert.equal(
+    verifySameOriginMutation({
+      origin: 'https://ais-dev-demo-123.us-east1.run.app',
+      host: 'localhost:3000',
+      xRequestedWith: 'XMLHttpRequest',
+    }),
+    true,
+  );
+  assert.equal(
+    verifySameOriginMutation({
+      origin: 'https://painel.agrovendedor.com.br',
+      host: 'localhost:3000',
+      appUrl: 'https://painel.agrovendedor.com.br',
       xRequestedWith: 'XMLHttpRequest',
     }),
     true,

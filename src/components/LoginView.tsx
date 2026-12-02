@@ -112,9 +112,6 @@ export function LoginView({
               Agrovendedor
             </span>
           </div>
-          <p className="text-xs text-slate-500">
-            Painel comercial de campanhas com parceiras
-          </p>
         </div>
 
         <section
@@ -157,7 +154,7 @@ export function LoginView({
                 htmlFor="login-email"
                 className="block text-xs font-medium text-slate-600"
               >
-                E-mail <span className="font-normal text-slate-400">(opcional)</span>
+                E-mail
               </label>
               <input
                 id="login-email"
