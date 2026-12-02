@@ -1,0 +1,302 @@
+import 'dotenv/config';
+import express from 'express';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import {
+  BackendSheetsError,
+  isValidMeetingStatus,
+  readSpreadsheetFromBackend,
+  updateAppointmentOnBackend,
+} from './server/googleSheetsBackend.ts';
+import {
+  buildClearSessionCookieHeader,
+  buildSessionCookieHeader,
+  claimInitialPasscode,
+  clearFailedAttempts,
+  createAuthGateStore,
+  createSessionSigningKey,
+  extractRequestSessionToken,
+  isRateLimited,
+  recordFailedAttempt,
+  resolveAuthGateStatus,
+  signSessionToken,
+  verifyLoginAttempt,
+  verifySameOriginMutation,
+  verifySessionToken,
+  type DashboardSessionPayload,
+} from './server/authGate.ts';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const PORT = Number(process.env.PORT) || 3000;
+const IS_PRODUCTION = process.env.NODE_ENV === 'production';
+
+async function startServer() {
+  const app = express();
+  app.set('trust proxy', 1);
+  app.use(express.json({ limit: '64kb' }));
+
+  const authStore = createAuthGateStore();
+  const signingKey = createSessionSigningKey(process.env);
+
+  const readSessionFromRequest = (
+    req: express.Request,
+  ): DashboardSessionPayload | null => {
+    const token = extractRequestSessionToken({
+      cookie: req.headers.cookie,
+      authorization: req.headers.authorization,
+    });
+    return verifySessionToken(token, signingKey, authStore);
+  };
+
+  const enforceCsrf: express.RequestHandler = (req, res, next) => {
+    const ok = verifySameOriginMutation({
+      origin: req.get('origin'),
+      host: req.get('host'),
+      xForwardedHost: req.get('x-forwarded-host'),
+      xRequestedWith: req.get('x-requested-with'),
+    });
+    if (!ok) {
+      res.status(403).json({
+        code: 'CSRF_FORBIDDEN',
+        message: 'Requisição bloqueada por validação de origem.',
+      });
+      return;
+    }
+    next();
+  };
+
+  const requireDashboardSession: express.RequestHandler = (req, res, next) => {
+    const session = readSessionFromRequest(req);
+    if (!session) {
+      res.status(401).json({
+        code: 'UNAUTHORIZED',
+        message: 'Sessão não autenticada. Faça login para acessar o painel.',
+      });
+      return;
+    }
+    next();
+  };
+
+  app.get('/api/health', (_req, res) => {
+    res.json({ ok: true });
+  });
+
+  app.get('/api/auth/session', (req, res) => {
+    const gate = resolveAuthGateStatus(process.env, authStore);
+    const session = readSessionFromRequest(req);
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      authenticated: Boolean(session),
+      needsSetup: gate.needsSetup,
+      hasEnvPasscode: gate.hasEnvPasscode,
+      email: session?.email ?? null,
+      remember: session?.remember ?? false,
+    });
+  });
+
+  app.post('/api/auth/setup', enforceCsrf, (req, res) => {
+    const clientKey = req.ip || 'unknown';
+    if (isRateLimited(authStore, clientKey)) {
+      res.status(429).json({
+        code: 'RATE_LIMITED',
+        message: 'Muitas tentativas seguidas. Aguarde alguns minutos e tente novamente.',
+      });
+      return;
+    }
+
+    const { email, passcode, remember } = (req.body ?? {}) as {
+      email?: unknown;
+      passcode?: unknown;
+      remember?: unknown;
+    };
+
+    const claim = claimInitialPasscode(
+      process.env,
+      authStore,
+      typeof passcode === 'string' ? passcode : '',
+      email,
+    );
+
+    if (!claim.ok) {
+      recordFailedAttempt(authStore, clientKey);
+      res.status(claim.status).json({
+        code: claim.status === 409 ? 'ALREADY_CONFIGURED' : 'VALIDATION_ERROR',
+        message: claim.message,
+      });
+      return;
+    }
+
+    clearFailedAttempts(authStore, clientKey);
+    const shouldRemember = remember !== false;
+    const { token } = signSessionToken(
+      { email: claim.email, remember: shouldRemember },
+      signingKey,
+    );
+    res.setHeader('Set-Cookie', buildSessionCookieHeader(token, shouldRemember));
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      authenticated: true,
+      needsSetup: false,
+      email: claim.email,
+      remember: shouldRemember,
+    });
+  });
+
+  app.post('/api/auth/login', enforceCsrf, (req, res) => {
+    const clientKey = req.ip || 'unknown';
+    if (isRateLimited(authStore, clientKey)) {
+      res.status(429).json({
+        code: 'RATE_LIMITED',
+        message: 'Muitas tentativas incorretas. Aguarde alguns minutos e tente novamente.',
+      });
+      return;
+    }
+
+    const { email, passcode, remember } = (req.body ?? {}) as {
+      email?: unknown;
+      passcode?: unknown;
+      remember?: unknown;
+    };
+
+    const result = verifyLoginAttempt(process.env, authStore, passcode, email);
+    if (!result.ok) {
+      recordFailedAttempt(authStore, clientKey);
+      res.status(result.status).json({
+        code: result.status === 401 ? 'INVALID_CREDENTIALS' : 'LOGIN_ERROR',
+        message: result.message,
+      });
+      return;
+    }
+
+    clearFailedAttempts(authStore, clientKey);
+    const shouldRemember = remember !== false;
+    const { token } = signSessionToken(
+      { email: result.email, remember: shouldRemember },
+      signingKey,
+    );
+    res.setHeader('Set-Cookie', buildSessionCookieHeader(token, shouldRemember));
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      authenticated: true,
+      needsSetup: false,
+      email: result.email,
+      remember: shouldRemember,
+    });
+  });
+
+  app.post('/api/auth/logout', enforceCsrf, (req, res) => {
+    const session = readSessionFromRequest(req);
+    if (session) {
+      authStore.revokedSessionIds.add(session.sid);
+    }
+    res.setHeader('Set-Cookie', buildClearSessionCookieHeader());
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ authenticated: false });
+  });
+
+  app.get('/api/sheets/data', requireDashboardSession, async (_req, res) => {
+    try {
+      const snapshot = await readSpreadsheetFromBackend(process.env);
+      res.json({
+        configured: true,
+        ...snapshot,
+      });
+    } catch (err) {
+      if (err instanceof BackendSheetsError) {
+        if (err.code === 'NOT_CONFIGURED') {
+          res.status(200).json({
+            configured: false,
+            code: err.code,
+            message: err.message,
+            missingVars: err.missingVars ?? [],
+          });
+          return;
+        }
+        res.status(err.httpStatus).json({
+          configured: true,
+          code: err.code,
+          message: err.message,
+          missingVars: err.missingVars ?? [],
+          retryable: err.retryable,
+          retryAfterSeconds: err.retryAfterSeconds,
+        });
+        return;
+      }
+      res.status(500).json({
+        configured: true,
+        code: 'UNKNOWN',
+        message: 'Erro interno ao consultar o Google Sheets no backend.',
+      });
+    }
+  });
+
+  app.patch(
+    '/api/sheets/appointments/:eventId',
+    enforceCsrf,
+    requireDashboardSession,
+    async (req, res) => {
+      const rawEventId = req.params.eventId;
+      const { status, sale } = (req.body ?? {}) as {
+        status?: unknown;
+        sale?: unknown;
+      };
+
+      if (!isValidMeetingStatus(status) || typeof sale !== 'boolean') {
+        res.status(400).json({
+          code: 'VALIDATION_ERROR',
+          message:
+            'Dados inválidos para atualização. Informe um Status válido e Venda booleana.',
+        });
+        return;
+      }
+
+      try {
+        const snapshot = await updateAppointmentOnBackend(
+          process.env,
+          rawEventId,
+          status,
+          sale,
+        );
+        res.json(snapshot);
+      } catch (err) {
+        if (err instanceof BackendSheetsError) {
+          res.status(err.httpStatus).json({
+            code: err.code,
+            message: err.message,
+            missingVars: err.missingVars ?? [],
+            retryable: err.retryable,
+            retryAfterSeconds: err.retryAfterSeconds,
+          });
+          return;
+        }
+        res.status(500).json({
+          code: 'UNKNOWN',
+          message: 'Erro interno ao atualizar a planilha no backend.',
+        });
+      }
+    },
+  );
+
+  if (!IS_PRODUCTION) {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(__dirname, 'dist');
+    app.use(express.static(distDir));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`Agrovendedor server listening on http://0.0.0.0:${PORT}`);
+  });
+}
+
+void startServer();

@@ -1,0 +1,6 @@
+{
+  "name": "Agrovendedor — Painel Comercial de Campanhas",
+  "description": "Dashboard comercial SaaS para acompanhamento de agendamentos, comparecimento, vendas e conversão das campanhas com parceiras da Agrovendedor.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
