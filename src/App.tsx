@@ -1,12 +1,18 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AlertCircle, ArrowRight, X } from 'lucide-react';
+import type { User } from 'firebase/auth';
+import { AlertCircle, ArrowRight, Link2, X } from 'lucide-react';
 import {
-  DashboardAuthError,
-  fetchDashboardSession,
-  loginDashboard,
   logoutDashboard,
-  setupDashboardPasscode,
+  signInWithEmail,
+  signInWithGoogle,
+  subscribeFirebaseAuth,
 } from './services/dashboardAuth';
+import {
+  recordStatusAudit,
+  saveSheetsIntegration,
+  subscribeSheetsIntegration,
+  type PersistedSheetsIntegration,
+} from './services/firestoreStore';
 import {
   fetchBackendSheetsData,
   SheetsProxyError,
@@ -43,6 +49,7 @@ import { PartnerRankingSection } from './components/PartnerRankingSection';
 import { AppointmentsTable } from './components/AppointmentsTable';
 import { AppointmentModal } from './components/AppointmentModal';
 import { LoginView } from './components/LoginView';
+import { SheetsConfigModal } from './components/SheetsConfigModal';
 
 const INITIAL_FILTERS: FilterState = {
   partner: 'Todas',
@@ -55,13 +62,19 @@ const INITIAL_FILTERS: FilterState = {
 type SyncReason = 'initial' | 'poll' | 'manual' | 'visibility';
 
 export default function App() {
-  const [dashboardAuthPhase, setDashboardAuthPhase] = useState<
+  const [authPhase, setAuthPhase] = useState<
     'checking' | 'unauthenticated' | 'authenticated'
   >('checking');
-  const [needsPasscodeSetup, setNeedsPasscodeSetup] = useState<boolean>(false);
-  const [dashboardEmail, setDashboardEmail] = useState<string | null>(null);
+  const [currentUser, setCurrentUser] = useState<User | null>(null);
   const [isLoginSubmitting, setIsLoginSubmitting] = useState<boolean>(false);
   const [loginError, setLoginError] = useState<string | null>(null);
+
+  const [sheetsConfig, setSheetsConfig] =
+    useState<PersistedSheetsIntegration | null>(null);
+  const [sheetsConfigLoaded, setSheetsConfigLoaded] = useState<boolean>(false);
+  const [isSheetsConfigOpen, setIsSheetsConfigOpen] = useState<boolean>(false);
+  const [isSavingSheetsConfig, setIsSavingSheetsConfig] = useState<boolean>(false);
+  const [notConfiguredMessage, setNotConfiguredMessage] = useState<string | null>(null);
 
   const [appointments, setAppointments] = useState<AppointmentRecord[]>([]);
   const [painelRows, setPainelRows] = useState<PainelSummaryRow[]>([]);
@@ -71,7 +84,6 @@ export default function App() {
   const [isManualSyncing, setIsManualSyncing] = useState<boolean>(false);
   const [syncError, setSyncError] = useState<string | null>(null);
   const [writeError, setWriteError] = useState<string | null>(null);
-  const [sessionCheckError, setSessionCheckError] = useState<boolean>(false);
 
   const [activeSection, setActiveSection] =
     useState<DashboardSection>('overview');
@@ -86,12 +98,17 @@ export default function App() {
   const [isModalSaving, setIsModalSaving] = useState<boolean>(false);
   const [modalError, setModalError] = useState<string | null>(null);
 
+  const sheetsConfigRef = useRef<PersistedSheetsIntegration | null>(null);
   const syncInFlightRef = useRef<boolean>(false);
   const pendingManualSyncRef = useRef<boolean>(false);
   const syncTimerRef = useRef<number | null>(null);
   const consecutiveErrorsRef = useRef<number>(0);
   const lastFingerprintRef = useRef<string>('');
   const hasLoadedOnceRef = useRef<boolean>(false);
+
+  useEffect(() => {
+    sheetsConfigRef.current = sheetsConfig;
+  }, [sheetsConfig]);
 
   const clearScheduledSync = useCallback(() => {
     if (syncTimerRef.current !== null) {
@@ -105,8 +122,11 @@ export default function App() {
   >(null);
 
   const performSync = useCallback(
-    async (options?: { reason?: SyncReason }) => {
-      if (dashboardAuthPhase !== 'authenticated') return;
+    async (options?: {
+      reason?: SyncReason;
+      overrideConfig?: PersistedSheetsIntegration | null;
+    }) => {
+      if (authPhase !== 'authenticated') return;
 
       const reason = options?.reason ?? 'poll';
       if (reason === 'poll' && document.visibilityState === 'hidden') {
@@ -136,15 +156,22 @@ export default function App() {
       let nextRetryAfterSeconds: number | undefined;
       let shouldScheduleNext = true;
 
+      const activeConfig =
+        options?.overrideConfig !== undefined
+          ? options.overrideConfig
+          : sheetsConfigRef.current;
+
       try {
         const response = await fetchBackendSheetsData({
           manual: reason === 'manual',
+          sheetsConfig: activeConfig,
         });
         if (!response.configured) {
           shouldScheduleNext = false;
           hasLoadedOnceRef.current = false;
           lastFingerprintRef.current = '';
-          setSyncError(response.message);
+          setSyncError(null);
+          setNotConfiguredMessage(response.message);
           setAppointments([]);
           setPainelRows([]);
           setLastSyncedAt(null);
@@ -154,6 +181,7 @@ export default function App() {
         const result = response.snapshot;
         consecutiveErrorsRef.current = 0;
         hasLoadedOnceRef.current = true;
+        setNotConfiguredMessage(null);
         setSyncError(null);
         setLastSyncedAt(result.syncedAt);
 
@@ -172,7 +200,9 @@ export default function App() {
           hasLoadedOnceRef.current = false;
           lastFingerprintRef.current = '';
           setSyncError(null);
-          setDashboardAuthPhase('unauthenticated');
+          setNotConfiguredMessage(null);
+          setAuthPhase('unauthenticated');
+          setCurrentUser(null);
           setLoginError('Sua sessão expirou. Entre novamente para continuar.');
         } else {
           consecutiveErrorsRef.current += 1;
@@ -201,14 +231,14 @@ export default function App() {
         }
       }
     },
-    [dashboardAuthPhase, clearScheduledSync],
+    [authPhase, clearScheduledSync],
   );
 
   const scheduleNextSync = useCallback(
     (retryAfterSeconds?: number) => {
       clearScheduledSync();
       if (
-        dashboardAuthPhase !== 'authenticated' ||
+        authPhase !== 'authenticated' ||
         document.visibilityState === 'hidden'
       ) {
         return;
@@ -223,39 +253,69 @@ export default function App() {
         void performSync({ reason: 'poll' });
       }, delayMs);
     },
-    [clearScheduledSync, dashboardAuthPhase, performSync],
+    [clearScheduledSync, authPhase, performSync],
   );
 
   useEffect(() => {
     scheduleNextSyncRef.current = scheduleNextSync;
   }, [scheduleNextSync]);
 
-  const verifyInitialSession = useCallback(async () => {
-    setDashboardAuthPhase('checking');
-    setLoginError(null);
-    setSessionCheckError(false);
-    try {
-      const session = await fetchDashboardSession();
-      setNeedsPasscodeSetup(session.needsSetup);
-      setDashboardEmail(session.email);
-      setDashboardAuthPhase(
-        session.authenticated ? 'authenticated' : 'unauthenticated',
-      );
-    } catch {
-      setSessionCheckError(true);
-      setDashboardAuthPhase('unauthenticated');
-      setLoginError(
-        'Não foi possível verificar a sessão agora. Clique em "Tentar novamente" ou recarregue a página.',
-      );
+  useEffect(() => {
+    const unsubscribe = subscribeFirebaseAuth((user, unauthorizedEmail) => {
+      if (user) {
+        setCurrentUser(user);
+        setAuthPhase('authenticated');
+        setLoginError(null);
+      } else {
+        clearScheduledSync();
+        hasLoadedOnceRef.current = false;
+        lastFingerprintRef.current = '';
+        consecutiveErrorsRef.current = 0;
+        sheetsConfigRef.current = null;
+        setCurrentUser(null);
+        setSheetsConfig(null);
+        setSheetsConfigLoaded(false);
+        setNotConfiguredMessage(null);
+        setAuthPhase('unauthenticated');
+        if (unauthorizedEmail) {
+          setLoginError(
+            `A conta "${unauthorizedEmail}" não possui permissão ou verificação de e-mail ativa para acessar este painel.`,
+          );
+        }
+      }
+    });
+
+    return () => unsubscribe();
+  }, [clearScheduledSync]);
+
+  useEffect(() => {
+    if (authPhase !== 'authenticated' || !currentUser) {
+      return;
     }
-  }, []);
+
+    setSheetsConfigLoaded(false);
+    const unsubscribe = subscribeSheetsIntegration(
+      (config) => {
+        sheetsConfigRef.current = config;
+        setSheetsConfig(config);
+        setSheetsConfigLoaded(true);
+      },
+      (err) => {
+        setSheetsConfigLoaded(true);
+        setSyncError(
+          err.message ||
+            'Não foi possível ler a configuração da planilha no Firestore.',
+        );
+      },
+    );
+
+    return () => unsubscribe();
+  }, [authPhase, currentUser]);
+
+  const sheetsConfigKey = `${sheetsConfig?.webAppUrl ?? ''}|${sheetsConfig?.token ?? ''}`;
 
   useEffect(() => {
-    void verifyInitialSession();
-  }, [verifyInitialSession]);
-
-  useEffect(() => {
-    if (dashboardAuthPhase !== 'authenticated') {
+    if (authPhase !== 'authenticated' || !sheetsConfigLoaded) {
       clearScheduledSync();
       return;
     }
@@ -275,65 +335,44 @@ export default function App() {
       clearScheduledSync();
       document.removeEventListener('visibilitychange', handleVisibilityChange);
     };
-  }, [dashboardAuthPhase, clearScheduledSync, performSync]);
+  }, [
+    authPhase,
+    sheetsConfigLoaded,
+    sheetsConfigKey,
+    clearScheduledSync,
+    performSync,
+  ]);
 
-  const handleDashboardLogin = async (params: {
-    email: string;
-    passcode: string;
-    remember: boolean;
-  }) => {
+  const handleGoogleLogin = async (remember: boolean) => {
     setIsLoginSubmitting(true);
     setLoginError(null);
-    setSessionCheckError(false);
     try {
-      const session = await loginDashboard(params);
-      setNeedsPasscodeSetup(session.needsSetup);
-      setDashboardEmail(session.email);
-      setDashboardAuthPhase('authenticated');
+      await signInWithGoogle(remember);
     } catch (err) {
-      if (err instanceof DashboardAuthError && err.status === 409) {
-        try {
-          const latest = await fetchDashboardSession();
-          setNeedsPasscodeSetup(latest.needsSetup);
-        } catch {
-          setNeedsPasscodeSetup(true);
-        }
-      }
       setLoginError(
         err instanceof Error
           ? err.message
-          : 'Não foi possível validar suas credenciais.',
+          : 'Não foi possível concluir o login com Google.',
       );
     } finally {
       setIsLoginSubmitting(false);
     }
   };
 
-  const handleDashboardSetup = async (params: {
+  const handleEmailLogin = async (params: {
     email: string;
-    passcode: string;
+    password: string;
     remember: boolean;
   }) => {
     setIsLoginSubmitting(true);
     setLoginError(null);
     try {
-      const session = await setupDashboardPasscode(params);
-      setNeedsPasscodeSetup(session.needsSetup);
-      setDashboardEmail(session.email);
-      setDashboardAuthPhase('authenticated');
+      await signInWithEmail(params);
     } catch (err) {
-      if (err instanceof DashboardAuthError && err.status === 409) {
-        try {
-          const latest = await fetchDashboardSession();
-          setNeedsPasscodeSetup(latest.needsSetup);
-        } catch {
-          setNeedsPasscodeSetup(false);
-        }
-      }
       setLoginError(
         err instanceof Error
           ? err.message
-          : 'Não foi possível salvar a senha de acesso.',
+          : 'Não foi possível validar suas credenciais no Firebase.',
       );
     } finally {
       setIsLoginSubmitting(false);
@@ -345,20 +384,46 @@ export default function App() {
     hasLoadedOnceRef.current = false;
     lastFingerprintRef.current = '';
     consecutiveErrorsRef.current = 0;
+    sheetsConfigRef.current = null;
     try {
       await logoutDashboard();
     } catch {
-      // ignora erro transitório ao limpar sessão
+      // ignora erro transitório ao encerrar sessão Firebase
     }
-    setDashboardAuthPhase('unauthenticated');
-    setDashboardEmail(null);
+    setAuthPhase('unauthenticated');
+    setCurrentUser(null);
+    setSheetsConfig(null);
+    setSheetsConfigLoaded(false);
+    setNotConfiguredMessage(null);
     setLoginError(null);
-    setSessionCheckError(false);
     setSyncError(null);
     setAppointments([]);
     setPainelRows([]);
     setLastSyncedAt(null);
     setWriteError(null);
+    setIsSheetsConfigOpen(false);
+  };
+
+  const handleSaveSheetsConfig = async (params: {
+    webAppUrl: string;
+    token: string;
+    spreadsheetTitle: string;
+  }) => {
+    if (!currentUser) {
+      throw new Error('Faça login novamente antes de salvar a configuração.');
+    }
+    setIsSavingSheetsConfig(true);
+    try {
+      const saved = await saveSheetsIntegration(currentUser, params);
+      sheetsConfigRef.current = saved;
+      setSheetsConfig(saved);
+      setNotConfiguredMessage(null);
+      setSyncError(null);
+      setIsSheetsConfigOpen(false);
+      await performSync({ reason: 'manual', overrideConfig: saved });
+    } finally {
+      setIsSavingSheetsConfig(false);
+    }
   };
 
   const todayIso = useMemo(() => getTodayIsoDate(), []);
@@ -432,6 +497,7 @@ export default function App() {
           target.id,
           nextStatus,
           effectiveSale,
+          sheetsConfigRef.current,
         );
         if (fromModal) {
           setEditingAppointment(null);
@@ -444,13 +510,28 @@ export default function App() {
         setPainelRows(snapshot.painelRows);
         setLastSyncedAt(snapshot.syncedAt);
         setSyncError(null);
+
+        if (currentUser) {
+          void recordStatusAudit(currentUser, {
+            eventId: target.id,
+            clientName: target.clientName,
+            partner: target.partner,
+            previousStatus: target.status,
+            nextStatus,
+            previousSale: target.sale,
+            nextSale: effectiveSale,
+          }).catch((auditErr) => {
+            console.warn('Falha ao registrar auditoria no Firestore:', auditErr);
+          });
+        }
       } catch (err) {
         setAppointments((prev) =>
           prev.map((item) => (item.id === target.id ? target : item)),
         );
         if (err instanceof SheetsProxyError && err.code === 'UNAUTHORIZED') {
           setEditingAppointment(null);
-          setDashboardAuthPhase('unauthenticated');
+          setAuthPhase('unauthenticated');
+          setCurrentUser(null);
           setLoginError('Sua sessão expirou. Entre novamente para continuar.');
         } else {
           const message =
@@ -474,7 +555,7 @@ export default function App() {
         }
       }
     },
-    [],
+    [currentUser],
   );
 
   const handleUpdateStatus = (id: string, nextStatus: MeetingStatus) => {
@@ -512,7 +593,7 @@ export default function App() {
     setFilters(INITIAL_FILTERS);
   };
 
-  if (dashboardAuthPhase === 'checking') {
+  if (authPhase === 'checking') {
     return (
       <div className="min-h-screen flex items-center justify-center bg-[#FCFCFE] px-4">
         <div className="w-full max-w-[420px] h-72 rounded-xl border border-slate-200/80 bg-white animate-pulse" />
@@ -520,21 +601,14 @@ export default function App() {
     );
   }
 
-  if (dashboardAuthPhase === 'unauthenticated') {
+  if (authPhase === 'unauthenticated') {
     return (
       <LoginView
-        needsSetup={needsPasscodeSetup}
         isSubmitting={isLoginSubmitting}
         errorMessage={loginError}
-        onClearError={() => {
-          setLoginError(null);
-          setSessionCheckError(false);
-        }}
-        onRetrySession={
-          sessionCheckError ? () => void verifyInitialSession() : undefined
-        }
-        onLogin={handleDashboardLogin}
-        onSetup={handleDashboardSetup}
+        onClearError={() => setLoginError(null)}
+        onGoogleLogin={handleGoogleLogin}
+        onEmailLogin={handleEmailLogin}
       />
     );
   }
@@ -547,7 +621,9 @@ export default function App() {
         mobileOpen={mobileMenuOpen}
         onCloseMobile={() => setMobileMenuOpen(false)}
         totalRecords={appointments.length}
-        dashboardEmail={dashboardEmail}
+        dashboardEmail={currentUser?.email ?? null}
+        sheetsConfigured={Boolean(sheetsConfig?.webAppUrl)}
+        onOpenSheetsConfig={() => setIsSheetsConfigOpen(true)}
         onSignOut={() => void handleSignOut()}
       />
 
@@ -569,6 +645,32 @@ export default function App() {
             totalCount={appointments.length}
           />
 
+          {notConfiguredMessage && (
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 rounded-xl border border-slate-200 bg-white p-5 shadow-xs">
+              <div className="flex items-start gap-3">
+                <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-[#242857]/[0.06] text-[#242857]">
+                  <Link2 className="h-4.5 w-4.5 text-[#74B42A]" aria-hidden="true" />
+                </div>
+                <div className="space-y-1">
+                  <h2 className="text-sm font-medium text-[#242857]">
+                    Conecte sua planilha do Google Sheets
+                  </h2>
+                  <p className="text-xs text-slate-500 leading-relaxed">
+                    {notConfiguredMessage}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setIsSheetsConfigOpen(true)}
+                className="shrink-0 inline-flex h-9 items-center justify-center gap-2 rounded-lg bg-[#242857] px-4 text-xs font-medium text-[#FCFCFE] hover:bg-[#1A1D42] transition-colors"
+              >
+                <Link2 className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Conectar planilha</span>
+              </button>
+            </div>
+          )}
+
           {syncError && (
             <div
               role="alert"
@@ -579,6 +681,13 @@ export default function App() {
                 <span className="truncate">{syncError}</span>
               </div>
               <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setIsSheetsConfigOpen(true)}
+                  className="font-medium underline underline-offset-2 hover:text-amber-950"
+                >
+                  Editar conexão
+                </button>
                 <button
                   type="button"
                   onClick={() => void performSync({ reason: 'manual' })}
@@ -700,6 +809,19 @@ export default function App() {
             }
           }}
           onSaveEdit={handleSaveModalEdit}
+        />
+      )}
+
+      {isSheetsConfigOpen && (
+        <SheetsConfigModal
+          currentConfig={sheetsConfig}
+          isSaving={isSavingSheetsConfig}
+          onSave={handleSaveSheetsConfig}
+          onClose={() => {
+            if (!isSavingSheetsConfig) {
+              setIsSheetsConfigOpen(false);
+            }
+          }}
         />
       )}
     </div>

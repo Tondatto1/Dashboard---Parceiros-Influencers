@@ -76,16 +76,25 @@ export function validateAppsScriptUrl(rawUrl: string): string | null {
   }
 }
 
+export interface AppsScriptOverrideConfig {
+  webAppUrl?: string | null;
+  token?: string | null;
+}
+
 export function resolveBackendSheetsConfig(
   env: Record<string, string | undefined>,
+  override?: AppsScriptOverrideConfig,
 ): ResolvedBackendConfig {
-  const rawAppsScriptUrl = (env.APPS_SCRIPT_WEBAPP_URL ?? '').trim();
+  const overrideUrl =
+    typeof override?.webAppUrl === 'string' ? override.webAppUrl.trim() : '';
+  const rawAppsScriptUrl = overrideUrl || (env.APPS_SCRIPT_WEBAPP_URL ?? '').trim();
+
   if (!rawAppsScriptUrl) {
     return {
       configured: false,
-      missing: ['APPS_SCRIPT_WEBAPP_URL'],
+      missing: ['webAppUrl'],
       message:
-        'A integração com o Apps Script aguarda a configuração de APPS_SCRIPT_WEBAPP_URL em Settings → Secrets.',
+        'Conecte a URL do Web App do Google Apps Script dentro do painel para carregar os dados da planilha.',
     };
   }
 
@@ -93,18 +102,22 @@ export function resolveBackendSheetsConfig(
   if (!validUrl) {
     return {
       configured: false,
-      missing: ['APPS_SCRIPT_WEBAPP_URL'],
+      missing: ['webAppUrl'],
       message:
-        'A URL configurada em APPS_SCRIPT_WEBAPP_URL precisa ser um endereço HTTPS válido de script.google.com.',
+        'A URL do Apps Script precisa ser um endereço HTTPS válido de script.google.com.',
     };
   }
+
+  const overrideToken =
+    typeof override?.token === 'string' ? override.token.trim() : '';
+  const envToken = (env.APPS_SCRIPT_TOKEN ?? '').trim();
 
   return {
     configured: true,
     config: {
       mode: 'apps_script',
       webAppUrl: validUrl,
-      token: (env.APPS_SCRIPT_TOKEN ?? '').trim(),
+      token: overrideUrl ? overrideToken : overrideToken || envToken,
     },
   };
 }
@@ -291,9 +304,13 @@ async function callAppsScript(
 
 export async function readSpreadsheetFromBackend(
   env: Record<string, string | undefined>,
-  options?: { bypassCache?: boolean; timeoutMs?: number },
+  options?: {
+    bypassCache?: boolean;
+    timeoutMs?: number;
+    override?: AppsScriptOverrideConfig;
+  },
 ): Promise<SpreadsheetSyncResult> {
-  const resolved = resolveBackendSheetsConfig(env);
+  const resolved = resolveBackendSheetsConfig(env, options?.override);
   if (!resolved.configured) {
     throw new BackendSheetsError(
       'NOT_CONFIGURED',
@@ -404,8 +421,9 @@ export async function updateAppointmentOnBackend(
   eventId: string,
   status: MeetingStatus,
   sale: boolean,
+  override?: AppsScriptOverrideConfig,
 ): Promise<SpreadsheetSyncResult> {
-  const resolved = resolveBackendSheetsConfig(env);
+  const resolved = resolveBackendSheetsConfig(env, override);
   if (!resolved.configured) {
     throw new BackendSheetsError(
       'NOT_CONFIGURED',

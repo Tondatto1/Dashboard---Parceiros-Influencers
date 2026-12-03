@@ -4,10 +4,8 @@ import type {
   PainelSummaryRow,
   SpreadsheetSyncResult,
 } from '../types/commercial';
-import {
-  clearInMemorySessionToken,
-  getInMemorySessionToken,
-} from './dashboardAuth';
+import { getFreshFirebaseIdToken } from './dashboardAuth';
+import type { PersistedSheetsIntegration } from './firestoreStore';
 
 export type ApiErrorCode =
   | 'NOT_CONFIGURED'
@@ -139,7 +137,7 @@ async function handleApiResponse(res: Response): Promise<BackendSyncResponse> {
         code: data.code ?? 'NOT_CONFIGURED',
         message:
           data.message ??
-          'A conexão perpétua no servidor aguarda configuração em Settings → Secrets.',
+          'Conecte o link do Web App do Google Apps Script dentro do painel.',
         missingVars: Array.isArray(data.missingVars) ? data.missingVars : [],
       };
     }
@@ -169,10 +167,6 @@ async function handleApiResponse(res: Response): Promise<BackendSyncResponse> {
       ? 'UNAUTHORIZED'
       : payload.code ?? (res.status >= 500 ? 'SERVER_ERROR' : 'UNKNOWN');
 
-  if (code === 'UNAUTHORIZED') {
-    clearInMemorySessionToken();
-  }
-
   throw new SheetsProxyError(
     code,
     payload.message || `Falha ao comunicar com o servidor (${res.status}).`,
@@ -187,24 +181,36 @@ async function handleApiResponse(res: Response): Promise<BackendSyncResponse> {
 
 export async function fetchBackendSheetsData(options?: {
   manual?: boolean;
+  sheetsConfig?: PersistedSheetsIntegration | null;
 }): Promise<BackendSyncResponse> {
-  const headers: Record<string, string> = {};
-  const token = getInMemorySessionToken();
-  if (token) {
-    headers.Authorization = `Bearer ${token}`;
+  const idToken = await getFreshFirebaseIdToken();
+  if (!idToken) {
+    throw new SheetsProxyError(
+      'UNAUTHORIZED',
+      'Sua sessão do Firebase expirou. Entre novamente para continuar.',
+      { status: 401, retryable: false },
+    );
   }
 
-  const endpoint = options?.manual
-    ? '/api/sheets/data?refresh=1'
-    : '/api/sheets/data';
-
   const res = await fetchSheetsWithTimeout(
-    endpoint,
+    options?.manual ? '/api/sheets/data?refresh=1' : '/api/sheets/data',
     {
-      method: 'GET',
-      credentials: 'include',
+      method: 'POST',
       cache: 'no-store',
-      headers,
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'XMLHttpRequest',
+        Authorization: `Bearer ${idToken}`,
+      },
+      body: JSON.stringify({
+        refresh: Boolean(options?.manual),
+        ...(options?.sheetsConfig?.webAppUrl
+          ? {
+              webAppUrl: options.sheetsConfig.webAppUrl,
+              token: options.sheetsConfig.token || '',
+            }
+          : {}),
+      }),
     },
     'Não foi possível conectar ao servidor do dashboard. Verifique sua conexão e tente novamente.',
   );
@@ -215,23 +221,36 @@ export async function updateBackendAppointment(
   eventId: string,
   status: MeetingStatus,
   sale: boolean,
+  sheetsConfig?: PersistedSheetsIntegration | null,
 ): Promise<SpreadsheetSyncResult> {
-  const headers: Record<string, string> = {
-    'Content-Type': 'application/json',
-    'X-Requested-With': 'XMLHttpRequest',
-  };
-  const token = getInMemorySessionToken();
-  if (token) {
-    headers.Authorization = `Bearer ${token}`;
+  const idToken = await getFreshFirebaseIdToken();
+  if (!idToken) {
+    throw new SheetsProxyError(
+      'UNAUTHORIZED',
+      'Sua sessão do Firebase expirou. Entre novamente para continuar.',
+      { status: 401, retryable: false },
+    );
   }
 
   const res = await fetchSheetsWithTimeout(
     `/api/sheets/appointments/${encodeURIComponent(eventId)}`,
     {
       method: 'PATCH',
-      credentials: 'include',
-      headers,
-      body: JSON.stringify({ status, sale }),
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'XMLHttpRequest',
+        Authorization: `Bearer ${idToken}`,
+      },
+      body: JSON.stringify({
+        status,
+        sale,
+        ...(sheetsConfig?.webAppUrl
+          ? {
+              webAppUrl: sheetsConfig.webAppUrl,
+              token: sheetsConfig.token || '',
+            }
+          : {}),
+      }),
     },
     'Não foi possível conectar ao servidor para salvar a alteração.',
   );

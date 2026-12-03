@@ -1,6 +1,7 @@
 import {
   BarChart3,
   CalendarCheck2,
+  Link2,
   LogOut,
   Users,
   X,
@@ -14,6 +15,8 @@ interface SidebarProps {
   onCloseMobile: () => void;
   totalRecords: number;
   dashboardEmail: string | null;
+  sheetsConfigured?: boolean;
+  onOpenSheetsConfig?: () => void;
   onSignOut: () => void;
 }
 
@@ -34,6 +37,8 @@ export function Sidebar({
   onCloseMobile,
   totalRecords,
   dashboardEmail,
+  sheetsConfigured = false,
+  onOpenSheetsConfig,
   onSignOut,
 }: SidebarProps) {
   const handleNav = (id: DashboardSection) => {
@@ -140,7 +145,32 @@ export function Sidebar({
           </p>
         </div>
 
-        <div className="pt-1">
+        <div className="pt-1 space-y-1">
+          {onOpenSheetsConfig && (
+            <button
+              type="button"
+              onClick={() => {
+                onOpenSheetsConfig();
+                onCloseMobile();
+              }}
+              className="w-full flex items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-100 hover:text-[#242857] transition-colors duration-150 whitespace-nowrap focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#242857]"
+            >
+              <span className="flex items-center gap-2">
+                <Link2
+                  className={`h-3.5 w-3.5 shrink-0 ${
+                    sheetsConfigured ? 'text-[#74B42A]' : 'text-amber-500'
+                  }`}
+                  aria-hidden="true"
+                />
+                <span>Conexão planilha</span>
+              </span>
+              {!sheetsConfigured && (
+                <span className="text-[10px] font-medium text-amber-600">
+                  Configurar
+                </span>
+              )}
+            </button>
+          )}
           <button
             type="button"
             onClick={() => {

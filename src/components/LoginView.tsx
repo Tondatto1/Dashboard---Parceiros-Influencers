@@ -1,95 +1,73 @@
 import { useState, type FormEvent } from 'react';
 import { motion } from 'motion/react';
-import { AlertCircle, ArrowRight, Eye, EyeOff, Lock, ShieldCheck } from 'lucide-react';
+import {
+  AlertCircle,
+  ArrowRight,
+  ChevronDown,
+  Eye,
+  EyeOff,
+  Mail,
+  ShieldCheck,
+} from 'lucide-react';
 import GradientWaves from './GradientWaves';
 
 interface LoginViewProps {
-  needsSetup: boolean;
   isSubmitting: boolean;
   errorMessage: string | null;
   onClearError?: () => void;
-  onRetrySession?: () => void;
-  onLogin: (params: {
+  onGoogleLogin: (remember: boolean) => Promise<void> | void;
+  onEmailLogin: (params: {
     email: string;
-    passcode: string;
-    remember: boolean;
-  }) => Promise<void> | void;
-  onSetup: (params: {
-    email: string;
-    passcode: string;
+    password: string;
     remember: boolean;
   }) => Promise<void> | void;
 }
 
-const LOGIN_IDENTIFIER_REGEX =
-  /^[a-z0-9][a-z0-9._%+-]*(?:@[a-z0-9.-]+\.[a-z]{2,}|(?:\.[a-z0-9-]{2,})+)$/;
+const LOGIN_EMAIL_REGEX = /^[a-z0-9][a-z0-9._%+-]*@[a-z0-9.-]+\.[a-z]{2,}$/;
 
-function cleanIdentifierInput(value: string): string {
-  return value.replace(/[\u200B-\u200D\uFEFF\u00A0]/g, '').trim();
+function cleanEmailInput(value: string): string {
+  return value.replace(/[\u200B-\u200D\uFEFF\u00A0]/g, '').trim().toLowerCase();
 }
 
 export function LoginView({
-  needsSetup,
   isSubmitting,
   errorMessage,
   onClearError,
-  onRetrySession,
-  onLogin,
-  onSetup,
+  onGoogleLogin,
+  onEmailLogin,
 }: LoginViewProps) {
+  const [showEmailForm, setShowEmailForm] = useState(false);
   const [email, setEmail] = useState('');
-  const [passcode, setPasscode] = useState('');
-  const [confirmPasscode, setConfirmPasscode] = useState('');
+  const [password, setPassword] = useState('');
   const [remember, setRemember] = useState(true);
-  const [showPasscode, setShowPasscode] = useState(false);
-  const [showConfirmPasscode, setShowConfirmPasscode] = useState(false);
+  const [showPassword, setShowPassword] = useState(false);
   const [validationError, setValidationError] = useState<string | null>(null);
 
-  const handleSubmit = (e: FormEvent) => {
+  const handleEmailSubmit = (e: FormEvent) => {
     e.preventDefault();
     setValidationError(null);
 
-    const trimmedEmail = cleanIdentifierInput(email);
-    const cleanedPasscode = passcode.replace(/[\u200B-\u200D\uFEFF]/g, '');
+    const trimmedEmail = cleanEmailInput(email);
+    const cleanedPassword = password.replace(/[\u200B-\u200D\uFEFF]/g, '');
 
     if (!trimmedEmail) {
       setValidationError('Informe o e-mail de acesso.');
       return;
     }
 
-    if (
-      trimmedEmail.length > 160 ||
-      !LOGIN_IDENTIFIER_REGEX.test(trimmedEmail.toLowerCase())
-    ) {
-      setValidationError('Informe um e-mail ou identificador de acesso válido.');
+    if (trimmedEmail.length > 160 || !LOGIN_EMAIL_REGEX.test(trimmedEmail)) {
+      setValidationError('Informe um endereço de e-mail válido.');
       return;
     }
 
-    if (!cleanedPasscode) {
+    if (!cleanedPassword) {
       setValidationError('Informe a senha de acesso.');
       return;
     }
 
-    if (needsSetup) {
-      if (cleanedPasscode.trim().length < 8) {
-        setValidationError('A senha deve ter pelo menos 8 caracteres.');
-        return;
-      }
-      if (cleanedPasscode !== confirmPasscode.replace(/[\u200B-\u200D\uFEFF]/g, '')) {
-        setValidationError('As senhas digitadas não coincidem.');
-        return;
-      }
-      void onSetup({
-        email: trimmedEmail.toLowerCase(),
-        passcode: cleanedPasscode,
-        remember,
-      });
-      return;
-    }
-
-    void onLogin({
-      email: trimmedEmail.toLowerCase(),
-      passcode: cleanedPasscode,
+    void onEmailLogin({
+      email: trimmedEmail,
+      password: cleanedPassword,
       remember,
     });
   };
@@ -182,20 +160,14 @@ export function LoginView({
         >
           <div className="flex items-start gap-3">
             <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-[#242857]/[0.06] text-[#242857]">
-              {needsSetup ? (
-                <ShieldCheck className="h-4.5 w-4.5 text-[#74B42A]" aria-hidden="true" />
-              ) : (
-                <Lock className="h-4 w-4" aria-hidden="true" />
-              )}
+              <ShieldCheck className="h-4.5 w-4.5 text-[#74B42A]" aria-hidden="true" />
             </div>
             <div className="space-y-1">
               <h1 id="login-heading" className="text-base font-medium text-[#242857]">
-                {needsSetup ? 'Definir senha de acesso' : 'Entrar no painel'}
+                Entrar no painel
               </h1>
               <p className="text-xs leading-relaxed text-slate-500">
-                {needsSetup
-                  ? 'Primeiro acesso: defina a senha do painel para proteger seus indicadores e agendamentos.'
-                  : 'Informe sua senha de acesso para visualizar os resultados comerciais e gerenciar agendamentos.'}
+                Entre com sua conta Google autorizada para acessar os indicadores comerciais e agendamentos.
               </p>
             </div>
           </div>
@@ -203,130 +175,46 @@ export function LoginView({
           {activeError && (
             <div
               role="alert"
-              className="flex items-start justify-between gap-2 rounded-lg border border-red-200 bg-red-50/70 px-3.5 py-2.5 text-xs text-red-700"
+              className="flex items-start gap-2 rounded-lg border border-red-200 bg-red-50/75 px-3.5 py-2.5 text-xs leading-relaxed text-red-700"
             >
-              <div className="flex items-start gap-2">
-                <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" aria-hidden="true" />
-                <span>{activeError}</span>
-              </div>
-              {onRetrySession && !validationError && (
-                <button
-                  type="button"
-                  onClick={onRetrySession}
-                  className="shrink-0 font-medium underline underline-offset-2 hover:text-red-900"
-                >
-                  Tentar novamente
-                </button>
-              )}
+              <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" aria-hidden="true" />
+              <span>{activeError}</span>
             </div>
           )}
 
-          <form onSubmit={handleSubmit} className="space-y-4" noValidate>
-            <div className="space-y-1.5">
-              <label
-                htmlFor="login-email"
-                className="block text-xs font-medium text-slate-600"
-              >
-                E-mail
-              </label>
-              <input
-                id="login-email"
-                type="text"
-                inputMode="email"
-                autoCapitalize="none"
-                autoCorrect="off"
-                spellCheck={false}
-                autoComplete="username"
-                value={email}
-                onChange={(e) => {
-                  setEmail(e.target.value);
-                  if (validationError) setValidationError(null);
-                  if (errorMessage) onClearError?.();
-                }}
-                placeholder="comercialagrovendedor@gmail.com"
-                disabled={isSubmitting}
-                required
-                className="h-10 w-full rounded-lg border border-slate-200 bg-[#FCFCFE] px-3 text-xs text-[#242857] placeholder:text-slate-400 focus:border-[#242857] focus:bg-white focus:outline-none transition-colors duration-150 disabled:opacity-60"
-              />
-            </div>
-
-            <div className="space-y-1.5">
-              <label
-                htmlFor="login-passcode"
-                className="block text-xs font-medium text-slate-600"
-              >
-                {needsSetup ? 'Nova senha de acesso' : 'Senha'}
-              </label>
-              <div className="relative">
-                <input
-                  id="login-passcode"
-                  type={showPasscode ? 'text' : 'password'}
-                  autoComplete={needsSetup ? 'new-password' : 'current-password'}
-                  value={passcode}
-                  onChange={(e) => {
-                    setPasscode(e.target.value);
-                    if (validationError) setValidationError(null);
-                    if (errorMessage) onClearError?.();
-                  }}
-                  placeholder="Digite sua senha"
-                  disabled={isSubmitting}
-                  required
-                  className="h-10 w-full rounded-lg border border-slate-200 bg-[#FCFCFE] pl-3 pr-10 text-xs text-[#242857] placeholder:text-slate-400 focus:border-[#242857] focus:bg-white focus:outline-none transition-colors duration-150 disabled:opacity-60"
-                />
-                <button
-                  type="button"
-                  onClick={() => setShowPasscode((prev) => !prev)}
-                  aria-label={showPasscode ? 'Ocultar senha' : 'Mostrar senha'}
-                  className="absolute right-2 top-1/2 -translate-y-1/2 rounded-md p-1.5 text-slate-400 hover:bg-slate-100 hover:text-[#242857] transition-colors"
-                >
-                  {showPasscode ? (
-                    <EyeOff className="h-3.5 w-3.5" aria-hidden="true" />
-                  ) : (
-                    <Eye className="h-3.5 w-3.5" aria-hidden="true" />
-                  )}
-                </button>
-              </div>
-            </div>
-
-            {needsSetup && (
-              <div className="space-y-1.5">
-                <label
-                  htmlFor="login-passcode-confirm"
-                  className="block text-xs font-medium text-slate-600"
-                >
-                  Confirmar senha
-                </label>
-                <div className="relative">
-                  <input
-                    id="login-passcode-confirm"
-                    type={showConfirmPasscode ? 'text' : 'password'}
-                    autoComplete="new-password"
-                    value={confirmPasscode}
-                    onChange={(e) => setConfirmPasscode(e.target.value)}
-                    placeholder="Repita a senha definida"
-                    disabled={isSubmitting}
-                    required
-                    className="h-10 w-full rounded-lg border border-slate-200 bg-[#FCFCFE] pl-3 pr-10 text-xs text-[#242857] placeholder:text-slate-400 focus:border-[#242857] focus:bg-white focus:outline-none transition-colors duration-150 disabled:opacity-60"
+          <div className="space-y-3.5">
+            <button
+              type="button"
+              disabled={isSubmitting}
+              onClick={() => {
+                setValidationError(null);
+                onClearError?.();
+                void onGoogleLogin(remember);
+              }}
+              className="w-full inline-flex h-11 items-center justify-center gap-3 rounded-lg bg-[#242857] px-4 text-xs font-medium text-[#FCFCFE] hover:bg-[#1A1D42] transition-colors duration-150 disabled:opacity-60 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#242857]"
+            >
+              <span className="flex h-5 w-5 items-center justify-center rounded bg-white">
+                <svg className="h-3.5 w-3.5" viewBox="0 0 24 24" aria-hidden="true">
+                  <path
+                    fill="#4285F4"
+                    d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z"
                   />
-                  <button
-                    type="button"
-                    onClick={() => setShowConfirmPasscode((prev) => !prev)}
-                    aria-label={
-                      showConfirmPasscode
-                        ? 'Ocultar confirmação de senha'
-                        : 'Mostrar confirmação de senha'
-                    }
-                    className="absolute right-2 top-1/2 -translate-y-1/2 rounded-md p-1.5 text-slate-400 hover:bg-slate-100 hover:text-[#242857] transition-colors"
-                  >
-                    {showConfirmPasscode ? (
-                      <EyeOff className="h-3.5 w-3.5" aria-hidden="true" />
-                    ) : (
-                      <Eye className="h-3.5 w-3.5" aria-hidden="true" />
-                    )}
-                  </button>
-                </div>
-              </div>
-            )}
+                  <path
+                    fill="#34A853"
+                    d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z"
+                  />
+                  <path
+                    fill="#FBBC05"
+                    d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.07H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.93l2.85-2.22.81-.62z"
+                  />
+                  <path
+                    fill="#EA4335"
+                    d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.07l3.66 2.84c.87-2.6 3.3-4.53 6.16-4.53z"
+                  />
+                </svg>
+              </span>
+              <span>{isSubmitting ? 'Conectando...' : 'Entrar com Google'}</span>
+            </button>
 
             <label className="flex items-center gap-2.5 pt-0.5 cursor-pointer select-none">
               <input
@@ -337,32 +225,112 @@ export function LoginView({
                 className="h-4 w-4 rounded border-slate-300 text-[#242857] accent-[#242857] focus:ring-[#242857]"
               />
               <span className="text-xs text-slate-600">
-                Salvar este login neste navegador
+                Manter conectado neste navegador
               </span>
             </label>
+          </div>
 
+          <div className="border-t border-slate-100 pt-3.5 space-y-3">
             <button
-              type="submit"
-              disabled={isSubmitting}
-              className="w-full inline-flex h-10 items-center justify-center gap-2 rounded-lg bg-[#242857] px-4 text-xs font-medium text-[#FCFCFE] hover:bg-[#1A1D42] transition-colors duration-150 disabled:opacity-60 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#242857]"
+              type="button"
+              onClick={() => setShowEmailForm((prev) => !prev)}
+              aria-expanded={showEmailForm}
+              className="w-full flex items-center justify-between rounded-lg border border-slate-200/90 bg-[#FCFCFE] px-3 py-2 text-xs font-medium text-[#242857] hover:bg-slate-50 transition-colors"
             >
-              <span>
-                {isSubmitting
-                  ? needsSetup
-                    ? 'Salvando acesso...'
-                    : 'Entrando...'
-                  : needsSetup
-                    ? 'Salvar senha e entrar'
-                    : 'Entrar no painel'}
+              <span className="flex items-center gap-2">
+                <Mail className="h-3.5 w-3.5 text-slate-400" aria-hidden="true" />
+                <span>Ou entrar com e-mail e senha</span>
               </span>
-              {!isSubmitting && <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />}
+              <ChevronDown
+                className={`h-3.5 w-3.5 text-slate-400 transition-transform duration-150 ${
+                  showEmailForm ? 'rotate-180' : ''
+                }`}
+                aria-hidden="true"
+              />
             </button>
-          </form>
 
-          <p className="border-t border-slate-100 pt-3.5 text-[11px] leading-relaxed text-slate-400">
-            {needsSetup
-              ? 'Defina sua senha de acesso inicial para proteger os dados comerciais da Agrovendedor.'
-              : 'Acesso restrito ao painel comercial da Agrovendedor.'}
+            {showEmailForm && (
+              <form onSubmit={handleEmailSubmit} className="space-y-3 pt-1" noValidate>
+                <div className="space-y-1.5">
+                  <label
+                    htmlFor="login-email"
+                    className="block text-xs font-medium text-slate-600"
+                  >
+                    E-mail
+                  </label>
+                  <input
+                    id="login-email"
+                    type="email"
+                    inputMode="email"
+                    autoCapitalize="none"
+                    autoCorrect="off"
+                    spellCheck={false}
+                    autoComplete="username"
+                    value={email}
+                    onChange={(e) => {
+                      setEmail(e.target.value);
+                      if (validationError) setValidationError(null);
+                      if (errorMessage) onClearError?.();
+                    }}
+                    placeholder="comercialagrovendedor@gmail.com"
+                    disabled={isSubmitting}
+                    required
+                    className="h-10 w-full rounded-lg border border-slate-200 bg-[#FCFCFE] px-3 text-xs text-[#242857] placeholder:text-slate-400 focus:border-[#242857] focus:bg-white focus:outline-none transition-colors duration-150 disabled:opacity-60"
+                  />
+                </div>
+
+                <div className="space-y-1.5">
+                  <label
+                    htmlFor="login-passcode"
+                    className="block text-xs font-medium text-slate-600"
+                  >
+                    Senha
+                  </label>
+                  <div className="relative">
+                    <input
+                      id="login-passcode"
+                      type={showPassword ? 'text' : 'password'}
+                      autoComplete="current-password"
+                      value={password}
+                      onChange={(e) => {
+                        setPassword(e.target.value);
+                        if (validationError) setValidationError(null);
+                        if (errorMessage) onClearError?.();
+                      }}
+                      placeholder="Digite sua senha"
+                      disabled={isSubmitting}
+                      required
+                      className="h-10 w-full rounded-lg border border-slate-200 bg-[#FCFCFE] pl-3 pr-10 text-xs text-[#242857] placeholder:text-slate-400 focus:border-[#242857] focus:bg-white focus:outline-none transition-colors duration-150 disabled:opacity-60"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowPassword((prev) => !prev)}
+                      aria-label={showPassword ? 'Ocultar senha' : 'Mostrar senha'}
+                      className="absolute right-2 top-1/2 -translate-y-1/2 rounded-md p-1.5 text-slate-400 hover:bg-slate-100 hover:text-[#242857] transition-colors"
+                    >
+                      {showPassword ? (
+                        <EyeOff className="h-3.5 w-3.5" aria-hidden="true" />
+                      ) : (
+                        <Eye className="h-3.5 w-3.5" aria-hidden="true" />
+                      )}
+                    </button>
+                  </div>
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={isSubmitting}
+                  className="w-full inline-flex h-10 items-center justify-center gap-2 rounded-lg border border-[#242857] bg-white px-4 text-xs font-medium text-[#242857] hover:bg-[#242857] hover:text-[#FCFCFE] transition-colors duration-150 disabled:opacity-60 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#242857]"
+                >
+                  <span>{isSubmitting ? 'Entrando...' : 'Entrar com e-mail'}</span>
+                  {!isSubmitting && <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />}
+                </button>
+              </form>
+            )}
+          </div>
+
+          <p className="text-[11px] leading-relaxed text-slate-400">
+            Contas autorizadas: comercialagrovendedor@gmail.com e cerutticonsultoria@gmail.com.
           </p>
         </section>
       </motion.main>

@@ -1,0 +1,153 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Perfil do usuário autorizado do painel comercial Agrovendedor.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 160
+        },
+        "displayName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "role": {
+          "type": "string",
+          "enum": ["admin", "commercial"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "email", "role", "createdAt", "updatedAt"]
+    },
+    "SheetsIntegrationConfig": {
+      "title": "SheetsIntegrationConfig",
+      "description": "Configuração persistente do conector Google Apps Script da planilha RASTREAMENTO.",
+      "type": "object",
+      "properties": {
+        "webAppUrl": {
+          "type": "string",
+          "minLength": 20,
+          "maxLength": 512,
+          "pattern": "^https://script\\.google\\.com/"
+        },
+        "token": {
+          "type": "string",
+          "maxLength": 256
+        },
+        "spreadsheetTitle": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "updatedByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "updatedByEmail": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 160
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["webAppUrl", "updatedByUid", "updatedByEmail", "createdAt", "updatedAt"]
+    },
+    "StatusAuditEntry": {
+      "title": "StatusAuditEntry",
+      "description": "Registro imutável de auditoria para alterações de status e venda nos agendamentos.",
+      "type": "object",
+      "properties": {
+        "eventId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "clientName": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "partner": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "previousStatus": {
+          "type": "string",
+          "enum": ["Agendada", "Realizada", "Cancelada", "Não compareceu"]
+        },
+        "nextStatus": {
+          "type": "string",
+          "enum": ["Agendada", "Realizada", "Cancelada", "Não compareceu"]
+        },
+        "previousSale": {
+          "type": "boolean"
+        },
+        "nextSale": {
+          "type": "boolean"
+        },
+        "updatedByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "updatedByEmail": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 160
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "eventId",
+        "previousStatus",
+        "nextStatus",
+        "previousSale",
+        "nextSale",
+        "updatedByUid",
+        "updatedByEmail",
+        "createdAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Perfis privados de usuários autenticados autorizados no painel."
+    },
+    "/settings/sheetsIntegration": {
+      "schema": { "$ref": "#/entities/SheetsIntegrationConfig" },
+      "description": "Configuração ativa da URL do Web App Apps Script e token opcional da planilha."
+    },
+    "/statusAudit/{auditId}": {
+      "schema": { "$ref": "#/entities/StatusAuditEntry" },
+      "description": "Histórico imutável de alterações de status e venda realizadas no dashboard."
+    }
+  }
+}

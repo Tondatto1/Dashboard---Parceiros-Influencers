@@ -9,26 +9,13 @@ import {
   BackendSheetsError,
   isValidMeetingStatus,
   readSpreadsheetFromBackend,
-  resolveBackendSheetsConfig,
   updateAppointmentOnBackend,
 } from './server/googleSheetsBackend.ts';
 import {
-  buildClearSessionCookieHeader,
-  buildSessionCookieHeader,
-  claimInitialPasscode,
-  clearFailedAttempts,
-  createAuthGateStore,
-  createSessionSigningKey,
-  extractRequestSessionToken,
-  isRateLimited,
-  recordFailedAttempt,
-  resolveAuthGateStatus,
-  revokeSessionId,
-  signSessionToken,
-  verifyLoginAttempt,
+  loadFirebaseProjectId,
+  verifyDashboardBearerRequest,
   verifySameOriginMutation,
-  verifySessionToken,
-  type DashboardSessionPayload,
+  type VerifiedDashboardUser,
 } from './server/authGate.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -41,13 +28,32 @@ const IS_PRODUCTION = process.env.NODE_ENV === 'production';
 dns.setDefaultResultOrder('ipv4first');
 net.setDefaultAutoSelectFamily(false);
 
-function prewarmSpreadsheetCache(): void {
-  const cfg = resolveBackendSheetsConfig(process.env);
-  if (cfg.configured) {
-    void readSpreadsheetFromBackend(process.env).catch(() => {
-      // erro será tratado normalmente quando o painel consultar /api/sheets/data
-    });
-  }
+interface AuthenticatedRequest extends express.Request {
+  dashboardUser?: VerifiedDashboardUser;
+}
+
+function readSheetsOverrideFromRequest(req: express.Request): {
+  webAppUrl?: string;
+  token?: string;
+} {
+  const headerUrl = req.get('x-apps-script-url');
+  const headerToken = req.get('x-apps-script-token');
+  const body = (req.body ?? {}) as { webAppUrl?: unknown; token?: unknown };
+
+  const webAppUrl =
+    typeof body.webAppUrl === 'string'
+      ? body.webAppUrl
+      : typeof headerUrl === 'string'
+        ? headerUrl
+        : undefined;
+  const token =
+    typeof body.token === 'string'
+      ? body.token
+      : typeof headerToken === 'string'
+        ? headerToken
+        : undefined;
+
+  return { webAppUrl, token };
 }
 
 async function startServer() {
@@ -65,34 +71,9 @@ async function startServer() {
   });
   app.use(express.json({ limit: '64kb' }));
 
-  const authStore = createAuthGateStore();
-  const signingKey = createSessionSigningKey(process.env);
-
-  const readSessionFromRequest = (
-    req: express.Request,
-  ): { session: DashboardSessionPayload | null; viaBearer: boolean } => {
+  const enforceCsrf: express.RequestHandler = (req, res, next) => {
     const authHeader = req.headers.authorization;
     if (authHeader && authHeader.toLowerCase().startsWith('bearer ')) {
-      const bearerToken = authHeader.slice(7).trim();
-      const verified = verifySessionToken(bearerToken, signingKey, authStore);
-      if (verified) {
-        return { session: verified, viaBearer: true };
-      }
-    }
-    const token = extractRequestSessionToken({
-      cookie: req.headers.cookie,
-      authorization: req.headers.authorization,
-    });
-    return {
-      session: verifySessionToken(token, signingKey, authStore),
-      viaBearer: false,
-    };
-  };
-
-  const enforceCsrf: express.RequestHandler = (req, res, next) => {
-    // Requisições autenticadas explicitamente via Bearer token em memória não sofrem CSRF de cookie
-    const { viaBearer } = readSessionFromRequest(req);
-    if (viaBearer) {
       next();
       return;
     }
@@ -114,154 +95,35 @@ async function startServer() {
     next();
   };
 
-  const requireDashboardSession: express.RequestHandler = (req, res, next) => {
-    const { session } = readSessionFromRequest(req);
-    if (!session) {
-      res.status(401).json({
-        code: 'UNAUTHORIZED',
-        message: 'Sessão não autenticada. Faça login para acessar o painel.',
+  const requireDashboardSession: express.RequestHandler = async (req, res, next) => {
+    const verification = await verifyDashboardBearerRequest(req.headers.authorization, {
+      env: process.env,
+    });
+    if (!verification.ok) {
+      res.status(verification.status).json({
+        code: verification.code,
+        message: verification.message,
       });
       return;
     }
+    (req as AuthenticatedRequest).dashboardUser = verification.user;
     next();
   };
 
   app.get('/api/health', (_req, res) => {
-    res.json({ ok: true });
-  });
-
-  app.get('/api/auth/session', (req, res) => {
-    const gate = resolveAuthGateStatus(process.env, authStore);
-    const { session } = readSessionFromRequest(req);
-    const rawToken = session
-      ? extractRequestSessionToken({
-          cookie: req.headers.cookie,
-          authorization: req.headers.authorization,
-        })
-      : null;
-
     res.json({
-      authenticated: Boolean(session),
-      needsSetup: gate.needsSetup,
-      hasEnvPasscode: gate.hasEnvPasscode,
-      email: session?.email ?? null,
-      remember: session?.remember ?? false,
-      ...(session && rawToken ? { sessionToken: rawToken } : {}),
+      ok: true,
+      firebaseConfigured: Boolean(loadFirebaseProjectId()),
     });
   });
 
-  app.post('/api/auth/setup', enforceCsrf, (req, res) => {
-    const clientKey = req.ip || 'unknown';
-    if (isRateLimited(authStore, clientKey)) {
-      res.status(429).json({
-        code: 'RATE_LIMITED',
-        message: 'Muitas tentativas seguidas. Aguarde alguns minutos e tente novamente.',
-      });
-      return;
-    }
-
-    const { email, passcode, remember } = (req.body ?? {}) as {
-      email?: unknown;
-      passcode?: unknown;
-      remember?: unknown;
-    };
-
-    const claim = claimInitialPasscode(
-      process.env,
-      authStore,
-      typeof passcode === 'string' ? passcode : '',
-      email,
-    );
-
-    if (!claim.ok) {
-      res.status(claim.status).json({
-        code: claim.status === 409 ? 'ALREADY_CONFIGURED' : 'VALIDATION_ERROR',
-        message: claim.message,
-      });
-      return;
-    }
-
-    clearFailedAttempts(authStore, clientKey);
-    const shouldRemember = remember !== false;
-    const { token } = signSessionToken(
-      { email: claim.email, remember: shouldRemember },
-      signingKey,
-    );
-    res.setHeader('Set-Cookie', buildSessionCookieHeader(token, shouldRemember));
-    prewarmSpreadsheetCache();
-    res.json({
-      authenticated: true,
-      needsSetup: false,
-      email: claim.email,
-      remember: shouldRemember,
-      sessionToken: token,
-    });
-  });
-
-  app.post('/api/auth/login', enforceCsrf, (req, res) => {
-    const clientKey = req.ip || 'unknown';
-    if (isRateLimited(authStore, clientKey)) {
-      res.status(429).json({
-        code: 'RATE_LIMITED',
-        message: 'Muitas tentativas incorretas. Aguarde alguns minutos e tente novamente.',
-      });
-      return;
-    }
-
-    const { email, passcode, remember } = (req.body ?? {}) as {
-      email?: unknown;
-      passcode?: unknown;
-      remember?: unknown;
-    };
-
-    const result = verifyLoginAttempt(process.env, authStore, passcode, email);
-    if (!result.ok) {
-      if (result.isCredentialFailure) {
-        recordFailedAttempt(authStore, clientKey);
-      }
-      res.status(result.status).json({
-        code:
-          result.status === 409
-            ? 'NEEDS_SETUP'
-            : result.status === 401
-              ? 'INVALID_CREDENTIALS'
-              : 'LOGIN_ERROR',
-        message: result.message,
-      });
-      return;
-    }
-
-    clearFailedAttempts(authStore, clientKey);
-    const shouldRemember = remember !== false;
-    const { token } = signSessionToken(
-      { email: result.email, remember: shouldRemember },
-      signingKey,
-    );
-    res.setHeader('Set-Cookie', buildSessionCookieHeader(token, shouldRemember));
-    prewarmSpreadsheetCache();
-    res.json({
-      authenticated: true,
-      needsSetup: false,
-      email: result.email,
-      remember: shouldRemember,
-      sessionToken: token,
-    });
-  });
-
-  app.post('/api/auth/logout', enforceCsrf, (req, res) => {
-    const { session } = readSessionFromRequest(req);
-    if (session) {
-      revokeSessionId(authStore, session.sid);
-    }
-    res.setHeader('Set-Cookie', buildClearSessionCookieHeader());
-    res.json({ authenticated: false });
-  });
-
-  app.get('/api/sheets/data', requireDashboardSession, async (req, res) => {
+  app.post('/api/sheets/data', enforceCsrf, requireDashboardSession, async (req, res) => {
     try {
-      const bypassCache = req.query.refresh === '1';
+      const bypassCache = req.query.refresh === '1' || req.body?.refresh === true;
+      const override = readSheetsOverrideFromRequest(req);
       const snapshot = await readSpreadsheetFromBackend(process.env, {
         bypassCache,
+        override,
       });
       res.json({
         configured: true,
@@ -317,11 +179,13 @@ async function startServer() {
       }
 
       try {
+        const override = readSheetsOverrideFromRequest(req);
         const snapshot = await updateAppointmentOnBackend(
           process.env,
           rawEventId,
           status,
           sale,
+          override,
         );
         res.json(snapshot);
       } catch (err) {

@@ -1,228 +1,178 @@
-export interface DashboardSessionStatus {
-  authenticated: boolean;
-  needsSetup: boolean;
-  hasEnvPasscode: boolean;
-  email: string | null;
-  remember: boolean;
-  sessionToken?: string;
-}
+import {
+  browserLocalPersistence,
+  browserSessionPersistence,
+  onAuthStateChanged,
+  sendEmailVerification,
+  setPersistence,
+  signInWithEmailAndPassword,
+  signInWithPopup,
+  signOut,
+  type User,
+} from 'firebase/auth';
+import { auth, googleProvider, testFirestoreConnection } from './firebase';
+import { ensureUserProfile, isAuthorizedDashboardEmail } from './firestoreStore';
 
 export class DashboardAuthError extends Error {
   readonly code: string;
-  readonly status: number;
-  readonly retryable: boolean;
 
-  constructor(
-    code: string,
-    status: number,
-    message: string,
-    retryable = false,
-  ) {
+  constructor(code: string, message: string) {
     super(message);
     this.name = 'DashboardAuthError';
     this.code = code;
-    this.status = status;
-    this.retryable = retryable;
   }
 }
 
-// Mantém o token apenas em memória JS para suportar iframes/ambientes sem cookie,
-// sem jamais gravar credenciais em localStorage ou sessionStorage.
-let inMemorySessionToken: string | null = null;
+export function subscribeFirebaseAuth(
+  onUserChange: (user: User | null, unauthorizedEmail?: string | null) => void,
+): () => void {
+  return onAuthStateChanged(auth, async (user) => {
+    if (!user) {
+      onUserChange(null, null);
+      return;
+    }
 
-const AUTH_REQUEST_TIMEOUT_MS = 10_000;
-const SESSION_RETRY_DELAYS_MS = [350, 800, 1_400];
+    const email = user.email?.trim().toLowerCase() ?? '';
+    if (!user.emailVerified || !isAuthorizedDashboardEmail(email)) {
+      const blockedEmail = email || null;
+      await signOut(auth).catch(() => {});
+      onUserChange(null, blockedEmail);
+      return;
+    }
 
-export function getInMemorySessionToken(): string | null {
-  return inMemorySessionToken;
-}
-
-export function clearInMemorySessionToken(): void {
-  inMemorySessionToken = null;
-}
-
-async function fetchWithTimeout(
-  url: string,
-  init: RequestInit,
-  timeoutMs = AUTH_REQUEST_TIMEOUT_MS,
-): Promise<Response> {
-  const controller = new AbortController();
-  const timeoutHandle = window.setTimeout(() => {
-    controller.abort();
-  }, timeoutMs);
-
-  try {
-    return await fetch(url, {
-      ...init,
-      signal: controller.signal,
+    onUserChange(user, null);
+    void testFirestoreConnection();
+    void ensureUserProfile(user).catch((err) => {
+      console.error('Erro ao sincronizar perfil no Firestore:', err);
     });
+  });
+}
+
+async function applyPersistence(remember: boolean): Promise<void> {
+  try {
+    await setPersistence(
+      auth,
+      remember ? browserLocalPersistence : browserSessionPersistence,
+    );
+  } catch {
+    // alguns contextos restritos de iframe podem manter persistência em memória
+  }
+}
+
+function mapFirebaseAuthError(err: unknown): DashboardAuthError {
+  const rawCode =
+    typeof err === 'object' && err !== null && 'code' in err
+      ? String((err as { code?: unknown }).code)
+      : '';
+
+  switch (rawCode) {
+    case 'auth/popup-closed-by-user':
+      return new DashboardAuthError(
+        rawCode,
+        'A janela de autenticação do Google foi fechada antes da conclusão.',
+      );
+    case 'auth/popup-blocked':
+      return new DashboardAuthError(
+        rawCode,
+        'O navegador bloqueou o pop-up do Google. Permita pop-ups para este painel e tente novamente.',
+      );
+    case 'auth/operation-not-allowed':
+      return new DashboardAuthError(
+        rawCode,
+        'O login por e-mail e senha ainda não está ativado no Firebase Authentication. Use "Entrar com Google" acima ou ative E-mail/Senha no Console do Firebase.',
+      );
+    case 'auth/invalid-credential':
+    case 'auth/wrong-password':
+    case 'auth/user-not-found':
+      return new DashboardAuthError(
+        rawCode,
+        'E-mail ou senha incorretos no Firebase Authentication. Caso ainda não tenha cadastrado a senha lá, entre usando o botão "Entrar com Google".',
+      );
+    case 'auth/too-many-requests':
+      return new DashboardAuthError(
+        rawCode,
+        'Muitas tentativas seguidas. Aguarde alguns instantes e tente novamente.',
+      );
+    case 'auth/network-request-failed':
+      return new DashboardAuthError(
+        rawCode,
+        'Falha de conexão com o Firebase Authentication. Verifique sua internet.',
+      );
+    default:
+      return new DashboardAuthError(
+        rawCode || 'AUTH_ERROR',
+        err instanceof Error
+          ? err.message
+          : 'Não foi possível concluir a autenticação no Firebase.',
+      );
+  }
+}
+
+export async function signInWithGoogle(remember: boolean): Promise<User> {
+  await applyPersistence(remember);
+  try {
+    const result = await signInWithPopup(auth, googleProvider);
+    const email = result.user.email?.trim().toLowerCase() ?? '';
+    if (!result.user.emailVerified || !isAuthorizedDashboardEmail(email)) {
+      await signOut(auth).catch(() => {});
+      throw new DashboardAuthError(
+        'UNAUTHORIZED_EMAIL',
+        `A conta "${email || 'selecionada'}" não tem permissão neste painel. Entre com comercialagrovendedor@gmail.com ou cerutticonsultoria@gmail.com.`,
+      );
+    }
+    await ensureUserProfile(result.user);
+    return result.user;
   } catch (err) {
-    const isAbort =
-      err instanceof Error &&
-      (err.name === 'AbortError' || err.name === 'TimeoutError');
-    throw new DashboardAuthError(
-      'NETWORK',
-      isAbort ? 504 : 0,
-      isAbort
-        ? 'O servidor demorou para responder. Tente novamente.'
-        : 'Não foi possível conectar ao servidor do painel.',
-      true,
-    );
-  } finally {
-    window.clearTimeout(timeoutHandle);
+    if (err instanceof DashboardAuthError) throw err;
+    throw mapFirebaseAuthError(err);
   }
 }
 
-async function parseAuthResponse(res: Response): Promise<DashboardSessionStatus> {
-  const contentType = (res.headers.get('content-type') ?? '').toLowerCase();
-  const isJson = contentType.includes('application/json');
-
-  let payload: Record<string, unknown> | null = null;
-  if (isJson) {
-    try {
-      payload = (await res.json()) as Record<string, unknown>;
-    } catch {
-      payload = null;
-    }
-  }
-
-  if (!res.ok) {
-    if (res.status === 401) {
-      inMemorySessionToken = null;
-    }
-    const isTransientStatus = res.status >= 500 || res.status === 0;
-    const code =
-      payload && typeof payload.code === 'string'
-        ? payload.code
-        : isTransientStatus
-          ? 'SERVER_STARTING'
-          : 'AUTH_ERROR';
-    const message =
-      payload && typeof payload.message === 'string'
-        ? payload.message
-        : isTransientStatus
-          ? 'O servidor está finalizando a inicialização. Tentando novamente em instantes...'
-          : `Não foi possível autenticar (${res.status}).`;
-    throw new DashboardAuthError(code, res.status, message, isTransientStatus);
-  }
-
-  if (!payload || typeof payload.authenticated !== 'boolean') {
+export async function signInWithEmail(params: {
+  email: string;
+  password: string;
+  remember: boolean;
+}): Promise<User> {
+  const normalizedEmail = params.email.trim().toLowerCase();
+  if (!isAuthorizedDashboardEmail(normalizedEmail)) {
     throw new DashboardAuthError(
-      'INVALID_RESPONSE',
-      res.status || 502,
-      'Resposta inesperada ao verificar a sessão. Tentando novamente...',
-      true,
+      'UNAUTHORIZED_EMAIL',
+      'Apenas contas autorizadas (comercialagrovendedor@gmail.com ou cerutticonsultoria@gmail.com) podem acessar o painel.',
     );
   }
 
-  const token =
-    typeof payload.sessionToken === 'string' && payload.sessionToken.trim()
-      ? payload.sessionToken.trim()
-      : null;
-
-  if (payload.authenticated && token) {
-    inMemorySessionToken = token;
-  } else if (!payload.authenticated) {
-    inMemorySessionToken = null;
-  }
-
-  return {
-    authenticated: payload.authenticated,
-    needsSetup: Boolean(payload.needsSetup),
-    hasEnvPasscode: Boolean(payload.hasEnvPasscode),
-    email: typeof payload.email === 'string' ? payload.email : null,
-    remember: Boolean(payload.remember),
-    ...(token ? { sessionToken: token } : {}),
-  };
-}
-
-function waitMs(ms: number): Promise<void> {
-  return new Promise((resolve) => {
-    window.setTimeout(resolve, ms);
-  });
-}
-
-export async function fetchDashboardSession(): Promise<DashboardSessionStatus> {
-  let lastError: unknown = null;
-
-  for (let attempt = 0; attempt <= SESSION_RETRY_DELAYS_MS.length; attempt += 1) {
-    const headers: Record<string, string> = {};
-    if (inMemorySessionToken) {
-      headers.Authorization = `Bearer ${inMemorySessionToken}`;
+  await applyPersistence(params.remember);
+  try {
+    const result = await signInWithEmailAndPassword(
+      auth,
+      normalizedEmail,
+      params.password,
+    );
+    if (!result.user.emailVerified) {
+      await sendEmailVerification(result.user).catch(() => {});
+      await signOut(auth).catch(() => {});
+      throw new DashboardAuthError(
+        'EMAIL_NOT_VERIFIED',
+        'Confirme o link de verificação enviado para o seu e-mail ou acesse diretamente pelo botão "Entrar com Google".',
+      );
     }
-
-    try {
-      const res = await fetchWithTimeout('/api/auth/session', {
-        method: 'GET',
-        credentials: 'include',
-        cache: 'no-store',
-        headers,
-      });
-      return await parseAuthResponse(res);
-    } catch (err) {
-      lastError = err;
-      const canRetry =
-        err instanceof DashboardAuthError
-          ? err.retryable
-          : true;
-      if (!canRetry || attempt >= SESSION_RETRY_DELAYS_MS.length) {
-        throw err;
-      }
-      await waitMs(SESSION_RETRY_DELAYS_MS[attempt]);
-    }
+    await ensureUserProfile(result.user);
+    return result.user;
+  } catch (err) {
+    if (err instanceof DashboardAuthError) throw err;
+    throw mapFirebaseAuthError(err);
   }
-
-  throw lastError;
 }
 
-export async function setupDashboardPasscode(params: {
-  email?: string;
-  passcode: string;
-  remember: boolean;
-}): Promise<DashboardSessionStatus> {
-  const res = await fetchWithTimeout('/api/auth/setup', {
-    method: 'POST',
-    credentials: 'include',
-    headers: {
-      'Content-Type': 'application/json',
-      'X-Requested-With': 'XMLHttpRequest',
-    },
-    body: JSON.stringify(params),
-  });
-  return parseAuthResponse(res);
-}
-
-export async function loginDashboard(params: {
-  email?: string;
-  passcode: string;
-  remember: boolean;
-}): Promise<DashboardSessionStatus> {
-  const res = await fetchWithTimeout('/api/auth/login', {
-    method: 'POST',
-    credentials: 'include',
-    headers: {
-      'Content-Type': 'application/json',
-      'X-Requested-With': 'XMLHttpRequest',
-    },
-    body: JSON.stringify(params),
-  });
-  return parseAuthResponse(res);
+export async function getFreshFirebaseIdToken(): Promise<string | null> {
+  const user = auth.currentUser;
+  if (!user) return null;
+  try {
+    return await user.getIdToken();
+  } catch {
+    return null;
+  }
 }
 
 export async function logoutDashboard(): Promise<void> {
-  const headers: Record<string, string> = {
-    'X-Requested-With': 'XMLHttpRequest',
-  };
-  if (inMemorySessionToken) {
-    headers.Authorization = `Bearer ${inMemorySessionToken}`;
-  }
-  try {
-    await fetchWithTimeout('/api/auth/logout', {
-      method: 'POST',
-      credentials: 'include',
-      headers,
-    });
-  } finally {
-    inMemorySessionToken = null;
-  }
+  await signOut(auth);
 }

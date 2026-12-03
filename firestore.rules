@@ -1,0 +1,192 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() &&
+        request.auth.token.email is string &&
+        request.auth.token.email_verified == true;
+    }
+
+    function isAuthorizedDashboardUser() {
+      return isVerifiedUser() &&
+        request.auth.token.email in [
+          'cerutticonsultoria@gmail.com',
+          'comercialagrovendedor@gmail.com'
+        ];
+    }
+
+    function isAdmin() {
+      return isVerifiedUser() && (
+        request.auth.token.email == 'cerutticonsultoria@gmail.com' ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isValidUserProfile(data) {
+      return data.keys().hasAll(['uid', 'email', 'role', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'email', 'displayName', 'role', 'createdAt', 'updatedAt']) &&
+        isValidId(data.uid) &&
+        data.uid == request.auth.uid &&
+        data.email is string &&
+        data.email.size() >= 5 &&
+        data.email.size() <= 160 &&
+        data.email == request.auth.token.email &&
+        (!('displayName' in data) || (data.displayName is string && data.displayName.size() <= 120)) &&
+        data.role in ['admin', 'commercial'] &&
+        (data.role == 'commercial' || isAdmin()) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidSheetsIntegration(data) {
+      return data.keys().hasAll(['webAppUrl', 'updatedByUid', 'updatedByEmail', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['webAppUrl', 'token', 'spreadsheetTitle', 'updatedByUid', 'updatedByEmail', 'createdAt', 'updatedAt']) &&
+        data.webAppUrl is string &&
+        data.webAppUrl.size() >= 20 &&
+        data.webAppUrl.size() <= 512 &&
+        data.webAppUrl.matches('^https://script\\.google\\.com/macros/s/.*') &&
+        (!('token' in data) || (data.token is string && data.token.size() <= 256)) &&
+        (!('spreadsheetTitle' in data) || (data.spreadsheetTitle is string && data.spreadsheetTitle.size() <= 160)) &&
+        isValidId(data.updatedByUid) &&
+        data.updatedByUid == request.auth.uid &&
+        data.updatedByEmail is string &&
+        data.updatedByEmail.size() >= 5 &&
+        data.updatedByEmail.size() <= 160 &&
+        data.updatedByEmail == request.auth.token.email &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidStatusAudit(data) {
+      return data.keys().hasAll([
+          'eventId',
+          'previousStatus',
+          'nextStatus',
+          'previousSale',
+          'nextSale',
+          'updatedByUid',
+          'updatedByEmail',
+          'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'eventId',
+          'clientName',
+          'partner',
+          'previousStatus',
+          'nextStatus',
+          'previousSale',
+          'nextSale',
+          'updatedByUid',
+          'updatedByEmail',
+          'createdAt'
+        ]) &&
+        data.eventId is string &&
+        data.eventId.size() >= 1 &&
+        data.eventId.size() <= 160 &&
+        (!('clientName' in data) || (data.clientName is string && data.clientName.size() <= 160)) &&
+        (!('partner' in data) || (data.partner is string && data.partner.size() <= 80)) &&
+        data.previousStatus in ['Agendada', 'Realizada', 'Cancelada', 'Não compareceu'] &&
+        data.nextStatus in ['Agendada', 'Realizada', 'Cancelada', 'Não compareceu'] &&
+        data.previousSale is bool &&
+        data.nextSale is bool &&
+        (data.nextStatus == 'Realizada' || data.nextSale == false) &&
+        isValidId(data.updatedByUid) &&
+        data.updatedByUid == request.auth.uid &&
+        data.updatedByEmail is string &&
+        data.updatedByEmail.size() >= 5 &&
+        data.updatedByEmail.size() <= 160 &&
+        data.updatedByEmail == request.auth.token.email &&
+        data.createdAt is timestamp;
+    }
+
+    match /admins/{adminId} {
+      allow get: if isAuthorizedDashboardUser() && isValidId(adminId) && adminId == request.auth.uid;
+      allow list, write: if false;
+    }
+
+    match /users/{userId} {
+      allow get: if isAuthorizedDashboardUser() && isValidId(userId) && (userId == request.auth.uid || isAdmin());
+      allow list: if isAuthorizedDashboardUser() && existing().uid == request.auth.uid;
+      allow create: if isAuthorizedDashboardUser() &&
+        isValidId(userId) &&
+        userId == request.auth.uid &&
+        isValidUserProfile(incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isAuthorizedDashboardUser() &&
+        isValidId(userId) &&
+        userId == request.auth.uid &&
+        isValidUserProfile(incoming()) &&
+        incoming().uid == existing().uid &&
+        incoming().email == existing().email &&
+        incoming().role == existing().role &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'updatedAt']);
+      allow delete: if false;
+    }
+
+    match /settings/{docId} {
+      allow get: if isAuthorizedDashboardUser() && docId == 'sheetsIntegration';
+      allow list: if false;
+      allow create: if isAuthorizedDashboardUser() &&
+        docId == 'sheetsIntegration' &&
+        isValidSheetsIntegration(incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isAuthorizedDashboardUser() &&
+        docId == 'sheetsIntegration' &&
+        isValidSheetsIntegration(incoming()) &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'webAppUrl',
+          'token',
+          'spreadsheetTitle',
+          'updatedByUid',
+          'updatedByEmail',
+          'updatedAt'
+        ]);
+      allow delete: if false;
+    }
+
+    match /statusAudit/{auditId} {
+      allow get: if isAuthorizedDashboardUser() && isValidId(auditId);
+      allow list: if isAuthorizedDashboardUser() && existing().updatedByEmail in [
+        'cerutticonsultoria@gmail.com',
+        'comercialagrovendedor@gmail.com'
+      ];
+      allow create: if isAuthorizedDashboardUser() &&
+        isValidId(auditId) &&
+        isValidStatusAudit(incoming()) &&
+        incoming().createdAt == request.time;
+      allow update, delete: if false;
+    }
+
+    match /test/{docId} {
+      allow get: if isAuthorizedDashboardUser() && isValidId(docId) && docId == 'connection';
+      allow list, write: if false;
+    }
+  }
+}

@@ -9,11 +9,11 @@ import {
   validateAppsScriptUrl,
 } from './googleSheetsBackend.ts';
 
-test('resolveBackendSheetsConfig exige APPS_SCRIPT_WEBAPP_URL', () => {
+test('resolveBackendSheetsConfig exige webAppUrl via Firestore ou ambiente', () => {
   const res = resolveBackendSheetsConfig({});
   assert.equal(res.configured, false);
   if (!res.configured) {
-    assert.deepEqual(res.missing, ['APPS_SCRIPT_WEBAPP_URL']);
+    assert.deepEqual(res.missing, ['webAppUrl']);
   }
 });
 
@@ -35,6 +35,30 @@ test('validateAppsScriptUrl enforces HTTPS script.google.com allowlist (SSRF pro
     assert.equal(res.config.mode, 'apps_script');
     assert.equal(res.config.token, 'segredo-123');
   }
+
+  const fromFirestoreOverride = resolveBackendSheetsConfig(
+    {},
+    {
+      webAppUrl: 'https://script.google.com/macros/s/AKfycbFirestore/exec',
+      token: 'tok-firestore',
+    },
+  );
+  assert.equal(fromFirestoreOverride.configured, true);
+  if (fromFirestoreOverride.configured) {
+    assert.equal(
+      fromFirestoreOverride.config.webAppUrl,
+      'https://script.google.com/macros/s/AKfycbFirestore/exec',
+    );
+    assert.equal(fromFirestoreOverride.config.token, 'tok-firestore');
+  }
+
+  const badOverride = resolveBackendSheetsConfig(
+    {},
+    {
+      webAppUrl: 'https://169.254.169.254/latest/meta-data',
+    },
+  );
+  assert.equal(badOverride.configured, false);
 });
 
 test('readSpreadsheetFromBackend envia token via POST body, faz cache de 4s e invalida após update', async () => {
