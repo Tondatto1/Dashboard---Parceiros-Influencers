@@ -121,7 +121,9 @@ interface AppsScriptPayload {
   agendamentosValues?: unknown[][];
 }
 
-const READ_CACHE_TTL_MS = 4_000;
+const READ_CACHE_TTL_MS = 8_000;
+const STALE_CACHE_TTL_MS = 120_000;
+const DEFAULT_APPS_SCRIPT_TIMEOUT_MS = 28_000;
 
 let cachedReadSnapshot: {
   cacheKey: string;
@@ -162,25 +164,44 @@ function mapAppsScriptPayloadError(data: AppsScriptPayload): BackendSheetsError 
 async function callAppsScript(
   config: AppsScriptConfig,
   body: Record<string, unknown>,
+  timeoutMs = DEFAULT_APPS_SCRIPT_TIMEOUT_MS,
 ): Promise<SpreadsheetSyncResult> {
+  const controller = new AbortController();
+  const timeoutHandle = setTimeout(() => {
+    controller.abort();
+  }, timeoutMs);
+
   let res: Response;
   try {
     // Envia sempre via POST JSON para evitar exposição do APPS_SCRIPT_TOKEN em URLs/logs
     res = await fetch(config.webAppUrl, {
       method: 'POST',
       redirect: 'follow',
-      headers: { 'Content-Type': 'application/json' },
+      signal: controller.signal,
+      headers: {
+        'Content-Type': 'application/json',
+        Connection: 'close',
+      },
       body: JSON.stringify({
         ...body,
         ...(config.token ? { token: config.token } : {}),
       }),
     });
-  } catch {
+  } catch (err) {
+    const isAbort =
+      err instanceof Error &&
+      (err.name === 'AbortError' || err.name === 'TimeoutError');
     throw new BackendSheetsError(
       'NETWORK',
-      502,
-      'Não foi possível conectar ao Web App do Google Apps Script.',
+      isAbort ? 504 : 502,
+      isAbort
+        ? 'A planilha demorou além do esperado para responder. Tentando novamente automaticamente.'
+        : 'Não foi possível conectar ao Web App do Google Apps Script.',
+      undefined,
+      { retryable: true },
     );
+  } finally {
+    clearTimeout(timeoutHandle);
   }
 
   const finalUrl = res.url || config.webAppUrl;
@@ -270,7 +291,7 @@ async function callAppsScript(
 
 export async function readSpreadsheetFromBackend(
   env: Record<string, string | undefined>,
-  options?: { bypassCache?: boolean },
+  options?: { bypassCache?: boolean; timeoutMs?: number },
 ): Promise<SpreadsheetSyncResult> {
   const resolved = resolveBackendSheetsConfig(env);
   if (!resolved.configured) {
@@ -284,21 +305,68 @@ export async function readSpreadsheetFromBackend(
 
   const config = resolved.config;
   const cacheKey = `${config.webAppUrl}:${config.token}`;
+  const nowMs = Date.now();
+  const hasMatchingCache =
+    Boolean(cachedReadSnapshot) && cachedReadSnapshot?.cacheKey === cacheKey;
+  const cacheAgeMs = hasMatchingCache && cachedReadSnapshot
+    ? nowMs - cachedReadSnapshot.fetchedAtMs
+    : Infinity;
 
-  if (
-    !options?.bypassCache &&
-    cachedReadSnapshot &&
-    cachedReadSnapshot.cacheKey === cacheKey &&
-    Date.now() - cachedReadSnapshot.fetchedAtMs < READ_CACHE_TTL_MS
-  ) {
-    return cachedReadSnapshot.snapshot;
+  const readWithFastRetry = async (): Promise<SpreadsheetSyncResult> => {
+    const startedAt = Date.now();
+    try {
+      return await callAppsScript(config, { action: 'read' }, options?.timeoutMs);
+    } catch (err) {
+      const elapsed = Date.now() - startedAt;
+      if (
+        elapsed < 5_000 &&
+        err instanceof BackendSheetsError &&
+        err.retryable &&
+        err.httpStatus !== 504 &&
+        (err.code === 'NETWORK' || err.code === 'SERVER_ERROR')
+      ) {
+        return callAppsScript(config, { action: 'read' }, options?.timeoutMs);
+      }
+      throw err;
+    }
+  };
+
+  if (!options?.bypassCache && hasMatchingCache && cachedReadSnapshot) {
+    if (cacheAgeMs < READ_CACHE_TTL_MS) {
+      return cachedReadSnapshot.snapshot;
+    }
+
+    // Stale-while-revalidate: entrega resposta imediata e revalida em segundo plano
+    if (cacheAgeMs < STALE_CACHE_TTL_MS) {
+      if (!inFlightRead || inFlightRead.cacheKey !== cacheKey) {
+        const bgPromise = readWithFastRetry()
+          .then((snapshot) => {
+            cachedReadSnapshot = {
+              cacheKey,
+              fetchedAtMs: Date.now(),
+              snapshot,
+            };
+            return snapshot;
+          })
+          .finally(() => {
+            if (inFlightRead?.promise === bgPromise) {
+              inFlightRead = null;
+            }
+          });
+        bgPromise.catch(() => {
+          // próximo ciclo tentará novamente caso a atualização em segundo plano falhe
+        });
+        inFlightRead = { cacheKey, promise: bgPromise };
+      }
+      return cachedReadSnapshot.snapshot;
+    }
   }
 
   if (inFlightRead && inFlightRead.cacheKey === cacheKey) {
     return inFlightRead.promise;
   }
 
-  const fetchPromise = callAppsScript(config, { action: 'read' })
+  const fetchPromise = readWithFastRetry()
     .then((snapshot) => {
       cachedReadSnapshot = {
         cacheKey,

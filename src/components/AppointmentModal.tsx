@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from 'react';
+import { useEffect, useState, type FormEvent } from 'react';
 import { motion } from 'motion/react';
 import { X } from 'lucide-react';
 import type { AppointmentRecord, MeetingStatus } from '../types/commercial';
@@ -25,6 +25,18 @@ export function AppointmentModal({
 }: AppointmentModalProps) {
   const [editStatus, setEditStatus] = useState<MeetingStatus>(appointment.status);
   const [editSale, setEditSale] = useState<boolean>(appointment.sale);
+
+  useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && !isSaving) {
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [isSaving, onClose]);
 
   const handleStatusChange = (nextStatus: MeetingStatus) => {
     setEditStatus(nextStatus);

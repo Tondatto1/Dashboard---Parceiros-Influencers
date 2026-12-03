@@ -6,6 +6,8 @@ interface LoginViewProps {
   needsSetup: boolean;
   isSubmitting: boolean;
   errorMessage: string | null;
+  onClearError?: () => void;
+  onRetrySession?: () => void;
   onLogin: (params: {
     email: string;
     passcode: string;
@@ -22,6 +24,8 @@ export function LoginView({
   needsSetup,
   isSubmitting,
   errorMessage,
+  onClearError,
+  onRetrySession,
   onLogin,
   onSetup,
 }: LoginViewProps) {
@@ -141,10 +145,21 @@ export function LoginView({
           {activeError && (
             <div
               role="alert"
-              className="flex items-start gap-2 rounded-lg border border-red-200 bg-red-50/70 px-3.5 py-2.5 text-xs text-red-700"
+              className="flex items-start justify-between gap-2 rounded-lg border border-red-200 bg-red-50/70 px-3.5 py-2.5 text-xs text-red-700"
             >
-              <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" aria-hidden="true" />
-              <span>{activeError}</span>
+              <div className="flex items-start gap-2">
+                <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" aria-hidden="true" />
+                <span>{activeError}</span>
+              </div>
+              {onRetrySession && !validationError && (
+                <button
+                  type="button"
+                  onClick={onRetrySession}
+                  className="shrink-0 font-medium underline underline-offset-2 hover:text-red-900"
+                >
+                  Tentar novamente
+                </button>
+              )}
             </div>
           )}
 
@@ -161,7 +176,11 @@ export function LoginView({
                 type="email"
                 autoComplete="email"
                 value={email}
-                onChange={(e) => setEmail(e.target.value)}
+                onChange={(e) => {
+                  setEmail(e.target.value);
+                  if (validationError) setValidationError(null);
+                  if (errorMessage) onClearError?.();
+                }}
                 placeholder="comercial@agrovendedor.com.br"
                 disabled={isSubmitting}
                 className="h-10 w-full rounded-lg border border-slate-200 bg-[#FCFCFE] px-3 text-xs text-[#242857] placeholder:text-slate-400 focus:border-[#242857] focus:bg-white focus:outline-none transition-colors duration-150 disabled:opacity-60"
@@ -181,7 +200,11 @@ export function LoginView({
                   type={showPasscode ? 'text' : 'password'}
                   autoComplete={needsSetup ? 'new-password' : 'current-password'}
                   value={passcode}
-                  onChange={(e) => setPasscode(e.target.value)}
+                  onChange={(e) => {
+                    setPasscode(e.target.value);
+                    if (validationError) setValidationError(null);
+                    if (errorMessage) onClearError?.();
+                  }}
                   placeholder="Digite sua senha"
                   disabled={isSubmitting}
                   required

@@ -442,6 +442,17 @@ export function verifySameOriginMutation(headers: {
 
 const RATE_LIMIT_WINDOW_MS = 5 * 60 * 1000;
 const RATE_LIMIT_MAX_ATTEMPTS = 8;
+const MAX_REVOKED_SESSIONS = 10_000;
+
+export function revokeSessionId(store: AuthGateStore, sid: string): void {
+  if (store.revokedSessionIds.size >= MAX_REVOKED_SESSIONS) {
+    const oldest = store.revokedSessionIds.values().next().value;
+    if (oldest) {
+      store.revokedSessionIds.delete(oldest);
+    }
+  }
+  store.revokedSessionIds.add(sid);
+}
 
 export function isRateLimited(
   store: AuthGateStore,
@@ -450,7 +461,9 @@ export function isRateLimited(
 ): boolean {
   const attempts = store.failedAttempts.get(clientKey) ?? [];
   const recent = attempts.filter((ts) => nowMs - ts < RATE_LIMIT_WINDOW_MS);
-  if (recent.length !== attempts.length) {
+  if (recent.length === 0) {
+    store.failedAttempts.delete(clientKey);
+  } else if (recent.length !== attempts.length) {
     store.failedAttempts.set(clientKey, recent);
   }
   return recent.length >= RATE_LIMIT_MAX_ATTEMPTS;

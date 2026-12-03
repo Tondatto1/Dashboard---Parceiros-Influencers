@@ -56,7 +56,11 @@ test('computeSyncFingerprint detects changes and stays stable when data is ident
   const fpChanged = computeSyncFingerprint(painel, [
     { ...baseRecord, sale: true },
   ]);
+  const fpMetaChanged = computeSyncFingerprint(painel, [
+    { ...baseRecord, eventTitle: 'Reunião atualizada' },
+  ]);
 
   assert.equal(fp1, fp2);
   assert.notEqual(fp1, fpChanged);
+  assert.notEqual(fp1, fpMetaChanged);
 });

@@ -87,8 +87,51 @@ function parseSnapshot(raw: RawSyncResponse): SpreadsheetSyncResult {
   };
 }
 
+const SHEETS_REQUEST_TIMEOUT_MS = 35_000;
+
+async function fetchSheetsWithTimeout(
+  url: string,
+  init: RequestInit,
+  networkErrorMessage: string,
+): Promise<Response> {
+  const controller = new AbortController();
+  const timeoutHandle = window.setTimeout(() => {
+    controller.abort();
+  }, SHEETS_REQUEST_TIMEOUT_MS);
+
+  try {
+    return await fetch(url, {
+      ...init,
+      signal: controller.signal,
+    });
+  } catch (err) {
+    const isAbort =
+      err instanceof Error &&
+      (err.name === 'AbortError' || err.name === 'TimeoutError');
+    throw new SheetsProxyError(
+      'NETWORK',
+      isAbort
+        ? 'A planilha demorou além do esperado para responder. Tentando novamente em instantes.'
+        : networkErrorMessage,
+      { status: isAbort ? 504 : 0, retryable: true },
+    );
+  } finally {
+    window.clearTimeout(timeoutHandle);
+  }
+}
+
 async function handleApiResponse(res: Response): Promise<BackendSyncResponse> {
+  const contentType = (res.headers.get('content-type') ?? '').toLowerCase();
+  const isJson = contentType.includes('application/json');
+
   if (res.ok) {
+    if (!isJson) {
+      throw new SheetsProxyError(
+        'SERVER_ERROR',
+        'Resposta inválida ao consultar a planilha. Tentando novamente...',
+        { status: 502, retryable: true },
+      );
+    }
     const data = (await res.json()) as RawSyncResponse;
     if (data.configured === false) {
       return {
@@ -113,14 +156,18 @@ async function handleApiResponse(res: Response): Promise<BackendSyncResponse> {
     retryable?: boolean;
     retryAfterSeconds?: number;
   } = {};
-  try {
-    payload = (await res.json()) as typeof payload;
-  } catch {
-    // ignore JSON error
+  if (isJson) {
+    try {
+      payload = (await res.json()) as typeof payload;
+    } catch {
+      // ignore JSON error
+    }
   }
 
   const code: ApiErrorCode =
-    res.status === 401 ? 'UNAUTHORIZED' : (payload.code ?? 'UNKNOWN');
+    res.status === 401
+      ? 'UNAUTHORIZED'
+      : payload.code ?? (res.status >= 500 ? 'SERVER_ERROR' : 'UNKNOWN');
 
   if (code === 'UNAUTHORIZED') {
     clearInMemorySessionToken();
@@ -132,34 +179,35 @@ async function handleApiResponse(res: Response): Promise<BackendSyncResponse> {
     {
       status: res.status,
       missingVars: Array.isArray(payload.missingVars) ? payload.missingVars : [],
-      retryable: payload.retryable,
+      retryable: payload.retryable ?? res.status >= 500,
       retryAfterSeconds: payload.retryAfterSeconds,
     },
   );
 }
 
-export async function fetchBackendSheetsData(): Promise<BackendSyncResponse> {
+export async function fetchBackendSheetsData(options?: {
+  manual?: boolean;
+}): Promise<BackendSyncResponse> {
   const headers: Record<string, string> = {};
   const token = getInMemorySessionToken();
   if (token) {
     headers.Authorization = `Bearer ${token}`;
   }
 
-  let res: Response;
-  try {
-    res = await fetch('/api/sheets/data', {
+  const endpoint = options?.manual
+    ? '/api/sheets/data?refresh=1'
+    : '/api/sheets/data';
+
+  const res = await fetchSheetsWithTimeout(
+    endpoint,
+    {
       method: 'GET',
       credentials: 'include',
       cache: 'no-store',
       headers,
-    });
-  } catch {
-    throw new SheetsProxyError(
-      'NETWORK',
-      'Não foi possível conectar ao servidor do dashboard. Verifique sua conexão e tente novamente.',
-      { status: 0, retryable: true },
-    );
-  }
+    },
+    'Não foi possível conectar ao servidor do dashboard. Verifique sua conexão e tente novamente.',
+  );
   return handleApiResponse(res);
 }
 
@@ -177,24 +225,16 @@ export async function updateBackendAppointment(
     headers.Authorization = `Bearer ${token}`;
   }
 
-  let res: Response;
-  try {
-    res = await fetch(
-      `/api/sheets/appointments/${encodeURIComponent(eventId)}`,
-      {
-        method: 'PATCH',
-        credentials: 'include',
-        headers,
-        body: JSON.stringify({ status, sale }),
-      },
-    );
-  } catch {
-    throw new SheetsProxyError(
-      'NETWORK',
-      'Não foi possível conectar ao servidor para salvar a alteração.',
-      { status: 0, retryable: true },
-    );
-  }
+  const res = await fetchSheetsWithTimeout(
+    `/api/sheets/appointments/${encodeURIComponent(eventId)}`,
+    {
+      method: 'PATCH',
+      credentials: 'include',
+      headers,
+      body: JSON.stringify({ status, sale }),
+    },
+    'Não foi possível conectar ao servidor para salvar a alteração.',
+  );
 
   const parsed = await handleApiResponse(res);
   if (!parsed.configured) {

@@ -24,14 +24,6 @@ function getCurrentMonthLabel(): string {
   return raw.charAt(0).toUpperCase() + raw.slice(1);
 }
 
-const PERIOD_OPTIONS: Array<{ value: PeriodFilter; label: string }> = [
-  { value: 'all', label: 'Todo o período' },
-  { value: 'current_month', label: getCurrentMonthLabel() },
-  { value: '7d', label: 'Últimos 7 dias' },
-  { value: '30d', label: 'Últimos 30 dias' },
-  { value: '90d', label: 'Últimos 90 dias' },
-];
-
 export function FilterBar({
   filters,
   onChange,
@@ -39,6 +31,13 @@ export function FilterBar({
   filteredCount,
   totalCount,
 }: FilterBarProps) {
+  const periodOptions: Array<{ value: PeriodFilter; label: string }> = [
+    { value: 'all', label: 'Todo o período' },
+    { value: 'current_month', label: getCurrentMonthLabel() },
+    { value: '7d', label: 'Últimos 7 dias' },
+    { value: '30d', label: 'Últimos 30 dias' },
+    { value: '90d', label: 'Últimos 90 dias' },
+  ];
   const hasActiveFilters =
     filters.partner !== 'Todas' ||
     filters.product !== 'Todos' ||
@@ -114,7 +113,7 @@ export function FilterBar({
           }
           className="h-8 rounded-lg border border-slate-200/80 bg-white px-2.5 text-xs font-normal text-[#242857] hover:border-slate-300 focus:border-[#242857] focus:outline-none transition-colors duration-150"
         >
-          {PERIOD_OPTIONS.map((opt) => (
+          {periodOptions.map((opt) => (
             <option key={opt.value} value={opt.value}>
               {opt.label}
             </option>

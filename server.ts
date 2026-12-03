@@ -1,4 +1,7 @@
 import 'dotenv/config';
+import dns from 'node:dns';
+import fs from 'node:fs';
+import net from 'node:net';
 import express from 'express';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -6,6 +9,7 @@ import {
   BackendSheetsError,
   isValidMeetingStatus,
   readSpreadsheetFromBackend,
+  resolveBackendSheetsConfig,
   updateAppointmentOnBackend,
 } from './server/googleSheetsBackend.ts';
 import {
@@ -19,6 +23,7 @@ import {
   isRateLimited,
   recordFailedAttempt,
   resolveAuthGateStatus,
+  revokeSessionId,
   signSessionToken,
   verifyLoginAttempt,
   verifySameOriginMutation,
@@ -31,6 +36,19 @@ const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT) || 3000;
 const IS_PRODUCTION = process.env.NODE_ENV === 'production';
+
+// Evita travamentos IPv6/Happy Eyeballs do Node ao conectar em script.google.com no Linux/Cloud Run
+dns.setDefaultResultOrder('ipv4first');
+net.setDefaultAutoSelectFamily(false);
+
+function prewarmSpreadsheetCache(): void {
+  const cfg = resolveBackendSheetsConfig(process.env);
+  if (cfg.configured) {
+    void readSpreadsheetFromBackend(process.env).catch(() => {
+      // erro será tratado normalmente quando o painel consultar /api/sheets/data
+    });
+  }
+}
 
 async function startServer() {
   const app = express();
@@ -171,6 +189,7 @@ async function startServer() {
       signingKey,
     );
     res.setHeader('Set-Cookie', buildSessionCookieHeader(token, shouldRemember));
+    prewarmSpreadsheetCache();
     res.json({
       authenticated: true,
       needsSetup: false,
@@ -218,6 +237,7 @@ async function startServer() {
       signingKey,
     );
     res.setHeader('Set-Cookie', buildSessionCookieHeader(token, shouldRemember));
+    prewarmSpreadsheetCache();
     res.json({
       authenticated: true,
       needsSetup: false,
@@ -230,15 +250,18 @@ async function startServer() {
   app.post('/api/auth/logout', enforceCsrf, (req, res) => {
     const { session } = readSessionFromRequest(req);
     if (session) {
-      authStore.revokedSessionIds.add(session.sid);
+      revokeSessionId(authStore, session.sid);
     }
     res.setHeader('Set-Cookie', buildClearSessionCookieHeader());
     res.json({ authenticated: false });
   });
 
-  app.get('/api/sheets/data', requireDashboardSession, async (_req, res) => {
+  app.get('/api/sheets/data', requireDashboardSession, async (req, res) => {
     try {
-      const snapshot = await readSpreadsheetFromBackend(process.env);
+      const bypassCache = req.query.refresh === '1';
+      const snapshot = await readSpreadsheetFromBackend(process.env, {
+        bypassCache,
+      });
       res.json({
         configured: true,
         ...snapshot,
@@ -319,19 +342,38 @@ async function startServer() {
     },
   );
 
-  if (!IS_PRODUCTION) {
-    const { createServer: createViteServer } = await import('vite');
-    const vite = await createViteServer({
-      server: { middlewareMode: true },
-      appType: 'spa',
+  app.use('/api', (_req, res) => {
+    res.status(404).json({
+      code: 'NOT_FOUND',
+      message: 'Rota de API não encontrada.',
     });
-    app.use(vite.middlewares);
+  });
+
+  if (!IS_PRODUCTION) {
+    const viteReady = import('vite').then(({ createServer }) =>
+      createServer({
+        server: { middlewareMode: true },
+        appType: 'spa',
+      }),
+    );
+
+    app.use((req, res, next) => {
+      void viteReady
+        .then((vite) => vite.middlewares(req, res, next))
+        .catch(next);
+    });
   } else {
     const distDir = path.resolve(__dirname, 'dist');
-    app.use(express.static(distDir));
-    app.get('*', (_req, res) => {
-      res.sendFile(path.join(distDir, 'index.html'));
-    });
+    if (fs.existsSync(distDir)) {
+      app.use(express.static(distDir));
+      app.get('*', (_req, res) => {
+        res.sendFile(path.join(distDir, 'index.html'));
+      });
+    } else {
+      app.get('*', (_req, res) => {
+        res.status(503).send('Build de produção ainda não gerado (dist ausente).');
+      });
+    }
   }
 
   app.listen(PORT, '0.0.0.0', () => {

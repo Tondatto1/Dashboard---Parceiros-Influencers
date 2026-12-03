@@ -69,7 +69,9 @@ export default function App() {
 
   const [isInitialLoading, setIsInitialLoading] = useState<boolean>(false);
   const [isManualSyncing, setIsManualSyncing] = useState<boolean>(false);
+  const [syncError, setSyncError] = useState<string | null>(null);
   const [writeError, setWriteError] = useState<string | null>(null);
+  const [sessionCheckError, setSessionCheckError] = useState<boolean>(false);
 
   const [activeSection, setActiveSection] =
     useState<DashboardSection>('overview');
@@ -85,6 +87,7 @@ export default function App() {
   const [modalError, setModalError] = useState<string | null>(null);
 
   const syncInFlightRef = useRef<boolean>(false);
+  const pendingManualSyncRef = useRef<boolean>(false);
   const syncTimerRef = useRef<number | null>(null);
   const consecutiveErrorsRef = useRef<number>(0);
   const lastFingerprintRef = useRef<string>('');
@@ -111,6 +114,10 @@ export default function App() {
       }
 
       if (syncInFlightRef.current) {
+        if (reason === 'manual') {
+          pendingManualSyncRef.current = true;
+          setIsManualSyncing(true);
+        }
         return;
       }
 
@@ -122,6 +129,7 @@ export default function App() {
       }
       if (reason === 'manual') {
         setIsManualSyncing(true);
+        setSyncError(null);
         consecutiveErrorsRef.current = 0;
       }
 
@@ -129,11 +137,14 @@ export default function App() {
       let shouldScheduleNext = true;
 
       try {
-        const response = await fetchBackendSheetsData();
+        const response = await fetchBackendSheetsData({
+          manual: reason === 'manual',
+        });
         if (!response.configured) {
           shouldScheduleNext = false;
           hasLoadedOnceRef.current = false;
           lastFingerprintRef.current = '';
+          setSyncError(response.message);
           setAppointments([]);
           setPainelRows([]);
           setLastSyncedAt(null);
@@ -143,6 +154,7 @@ export default function App() {
         const result = response.snapshot;
         consecutiveErrorsRef.current = 0;
         hasLoadedOnceRef.current = true;
+        setSyncError(null);
         setLastSyncedAt(result.syncedAt);
 
         const nextFingerprint = computeSyncFingerprint(
@@ -159,20 +171,33 @@ export default function App() {
           shouldScheduleNext = false;
           hasLoadedOnceRef.current = false;
           lastFingerprintRef.current = '';
+          setSyncError(null);
           setDashboardAuthPhase('unauthenticated');
           setLoginError('Sua sessão expirou. Entre novamente para continuar.');
         } else {
           consecutiveErrorsRef.current += 1;
           nextRetryAfterSeconds =
             err instanceof SheetsProxyError ? err.retryAfterSeconds : undefined;
+          if (!hasLoadedOnceRef.current || reason === 'manual') {
+            setSyncError(
+              err instanceof Error
+                ? err.message
+                : 'Não foi possível sincronizar os dados da planilha.',
+            );
+          }
         }
       } finally {
         syncInFlightRef.current = false;
         setIsInitialLoading(false);
         setIsManualSyncing(false);
 
-        if (shouldScheduleNext) {
+        if (pendingManualSyncRef.current && shouldScheduleNext) {
+          pendingManualSyncRef.current = false;
+          void performSync({ reason: 'manual' });
+        } else if (shouldScheduleNext) {
           scheduleNextSyncRef.current?.(nextRetryAfterSeconds);
+        } else {
+          pendingManualSyncRef.current = false;
         }
       }
     },
@@ -205,28 +230,29 @@ export default function App() {
     scheduleNextSyncRef.current = scheduleNextSync;
   }, [scheduleNextSync]);
 
-  useEffect(() => {
-    let active = true;
-    void fetchDashboardSession()
-      .then((session) => {
-        if (!active) return;
-        setNeedsPasscodeSetup(session.needsSetup);
-        setDashboardEmail(session.email);
-        setDashboardAuthPhase(
-          session.authenticated ? 'authenticated' : 'unauthenticated',
-        );
-      })
-      .catch(() => {
-        if (!active) return;
-        setDashboardAuthPhase('unauthenticated');
-        setLoginError(
-          'Não foi possível verificar a sessão. Recarregue a página.',
-        );
-      });
-    return () => {
-      active = false;
-    };
+  const verifyInitialSession = useCallback(async () => {
+    setDashboardAuthPhase('checking');
+    setLoginError(null);
+    setSessionCheckError(false);
+    try {
+      const session = await fetchDashboardSession();
+      setNeedsPasscodeSetup(session.needsSetup);
+      setDashboardEmail(session.email);
+      setDashboardAuthPhase(
+        session.authenticated ? 'authenticated' : 'unauthenticated',
+      );
+    } catch {
+      setSessionCheckError(true);
+      setDashboardAuthPhase('unauthenticated');
+      setLoginError(
+        'Não foi possível verificar a sessão agora. Clique em "Tentar novamente" ou recarregue a página.',
+      );
+    }
   }, []);
+
+  useEffect(() => {
+    void verifyInitialSession();
+  }, [verifyInitialSession]);
 
   useEffect(() => {
     if (dashboardAuthPhase !== 'authenticated') {
@@ -258,6 +284,7 @@ export default function App() {
   }) => {
     setIsLoginSubmitting(true);
     setLoginError(null);
+    setSessionCheckError(false);
     try {
       const session = await loginDashboard(params);
       setNeedsPasscodeSetup(session.needsSetup);
@@ -326,6 +353,8 @@ export default function App() {
     setDashboardAuthPhase('unauthenticated');
     setDashboardEmail(null);
     setLoginError(null);
+    setSessionCheckError(false);
+    setSyncError(null);
     setAppointments([]);
     setPainelRows([]);
     setLastSyncedAt(null);
@@ -378,7 +407,6 @@ export default function App() {
       nextSale: boolean,
       fromModal = false,
     ) => {
-      const previousSnapshot = appointments;
       const effectiveSale = nextStatus === 'Realizada' ? nextSale : false;
 
       setAppointments((prev) =>
@@ -415,8 +443,11 @@ export default function App() {
         setAppointments(snapshot.appointments);
         setPainelRows(snapshot.painelRows);
         setLastSyncedAt(snapshot.syncedAt);
+        setSyncError(null);
       } catch (err) {
-        setAppointments(previousSnapshot);
+        setAppointments((prev) =>
+          prev.map((item) => (item.id === target.id ? target : item)),
+        );
         if (err instanceof SheetsProxyError && err.code === 'UNAUTHORIZED') {
           setEditingAppointment(null);
           setDashboardAuthPhase('unauthenticated');
@@ -443,7 +474,7 @@ export default function App() {
         }
       }
     },
-    [appointments],
+    [],
   );
 
   const handleUpdateStatus = (id: string, nextStatus: MeetingStatus) => {
@@ -495,6 +526,13 @@ export default function App() {
         needsSetup={needsPasscodeSetup}
         isSubmitting={isLoginSubmitting}
         errorMessage={loginError}
+        onClearError={() => {
+          setLoginError(null);
+          setSessionCheckError(false);
+        }}
+        onRetrySession={
+          sessionCheckError ? () => void verifyInitialSession() : undefined
+        }
         onLogin={handleDashboardLogin}
         onSetup={handleDashboardSetup}
       />
@@ -530,6 +568,36 @@ export default function App() {
             filteredCount={filteredAppointments.length}
             totalCount={appointments.length}
           />
+
+          {syncError && (
+            <div
+              role="alert"
+              className="flex items-center justify-between gap-3 rounded-lg border border-amber-200 bg-amber-50/70 px-4 py-2.5 text-xs text-amber-800"
+            >
+              <div className="flex items-center gap-2 min-w-0">
+                <AlertCircle className="h-4 w-4 shrink-0" aria-hidden="true" />
+                <span className="truncate">{syncError}</span>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => void performSync({ reason: 'manual' })}
+                  disabled={isManualSyncing}
+                  className="font-medium underline underline-offset-2 hover:text-amber-950 disabled:opacity-50"
+                >
+                  Tentar novamente
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSyncError(null)}
+                  aria-label="Fechar aviso de sincronização"
+                  className="rounded p-1 hover:bg-amber-100/70 transition-colors"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            </div>
+          )}
 
           {writeError && (
             <div

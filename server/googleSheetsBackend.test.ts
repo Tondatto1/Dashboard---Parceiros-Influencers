@@ -137,3 +137,83 @@ test('isValidMeetingStatus validates allowed status strings strictly', () => {
   assert.equal(isValidMeetingStatus('Outro'), false);
   assert.equal(isValidMeetingStatus(123), false);
 });
+
+test('readSpreadsheetFromBackend handles timeout abort cleanly as retryable NETWORK error', async () => {
+  clearBackendSheetsCache();
+  const originalFetch = globalThis.fetch;
+
+  globalThis.fetch = ((_input: string | URL | Request, init?: RequestInit) =>
+    new Promise((_resolve, reject) => {
+      init?.signal?.addEventListener('abort', () => {
+        const err = new Error('The operation was aborted.');
+        err.name = 'AbortError';
+        reject(err);
+      });
+    })) as typeof fetch;
+
+  try {
+    const env = {
+      APPS_SCRIPT_WEBAPP_URL: 'https://script.google.com/macros/s/AKfycbTimeout/exec',
+    };
+    await assert.rejects(
+      () => readSpreadsheetFromBackend(env, { bypassCache: true, timeoutMs: 25 }),
+      (err: unknown) => {
+        assert.ok(err instanceof Error);
+        assert.equal((err as { code?: string }).code, 'NETWORK');
+        assert.equal((err as { retryable?: boolean }).retryable, true);
+        return true;
+      },
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+    clearBackendSheetsCache();
+  }
+});
+
+test('readSpreadsheetFromBackend supports bypassCache and blocks accounts.google.com redirect', async () => {
+  clearBackendSheetsCache();
+  const originalFetch = globalThis.fetch;
+  let calls = 0;
+
+  globalThis.fetch = (async () => {
+    calls += 1;
+    if (calls === 1) {
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          painelValues: [],
+          agendamentosValues: [],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }
+    const res = new Response('<html>Sign in</html>', {
+      status: 200,
+      headers: { 'Content-Type': 'text/html' },
+    });
+    Object.defineProperty(res, 'url', {
+      value: 'https://accounts.google.com/ServiceLogin',
+    });
+    return res;
+  }) as typeof fetch;
+
+  try {
+    const env = {
+      APPS_SCRIPT_WEBAPP_URL: 'https://script.google.com/macros/s/AKfycbRedirect/exec',
+    };
+    await readSpreadsheetFromBackend(env);
+    assert.equal(calls, 1);
+
+    await assert.rejects(
+      () => readSpreadsheetFromBackend(env, { bypassCache: true }),
+      (err: unknown) => {
+        assert.equal((err as { code?: string }).code, 'FORBIDDEN');
+        return true;
+      },
+    );
+    assert.equal(calls, 2);
+  } finally {
+    globalThis.fetch = originalFetch;
+    clearBackendSheetsCache();
+  }
+});

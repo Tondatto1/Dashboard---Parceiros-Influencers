@@ -54,7 +54,7 @@ export function computeSyncFingerprint(
   const appointmentsPart = appointments
     .map(
       (a) =>
-        `${a.id}|${a.partner}|${a.product}|${a.clientName}|${a.email}|${a.whatsapp}|${a.company}|${a.role}|${a.meetingDate}|${a.meetingTime}|${a.status}|${a.sale ? 1 : 0}|${a.sheetRowNumber ?? ''}`,
+        `${a.id}|${a.partner}|${a.product}|${a.clientName}|${a.email}|${a.whatsapp}|${a.company}|${a.role}|${a.bookingDate ?? ''}|${a.rawMeetingDateTime ?? ''}|${a.eventTitle ?? ''}|${a.meetingDate}|${a.meetingTime}|${a.status}|${a.sale ? 1 : 0}|${a.sheetRowNumber ?? ''}`,
     )
     .join(';');
 
