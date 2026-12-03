@@ -11,6 +11,10 @@ export const SESSION_COOKIE_NAME = 'agro_session';
 export const REMEMBER_MAX_AGE_SECONDS = 30 * 24 * 60 * 60; // 30 dias
 export const SESSION_DEFAULT_TTL_MS = 12 * 60 * 60 * 1000; // 12 horas
 export const MIN_PASSCODE_LENGTH = 8;
+export const DEFAULT_AUTHORIZED_LOGIN_ID = 'comercialagrovendedor@gmail.com';
+
+const LOGIN_IDENTIFIER_REGEX =
+  /^[a-z0-9][a-z0-9._%+-]*(?:@[a-z0-9.-]+\.[a-z]{2,}|(?:\.[a-z0-9-]{2,})+)$/;
 
 export interface DashboardSessionPayload {
   sid: string;
@@ -36,17 +40,21 @@ export function createAuthGateStore(): AuthGateStore {
   };
 }
 
+function stripInvisibleChars(value: string): string {
+  return value.replace(/[\u200B-\u200D\uFEFF\u00A0]/g, '').trim();
+}
+
 export function getEnvPasscode(
   env: Record<string, string | undefined>,
 ): string | null {
-  const raw = (env.DASHBOARD_ACCESS_PASSCODE ?? '').trim();
+  const raw = stripInvisibleChars(env.DASHBOARD_ACCESS_PASSCODE ?? '');
   return raw.length > 0 ? raw : null;
 }
 
 export function getEnvAllowedEmail(
   env: Record<string, string | undefined>,
 ): string | null {
-  const raw = (env.DASHBOARD_ACCESS_EMAIL ?? '').trim().toLowerCase();
+  const raw = stripInvisibleChars(env.DASHBOARD_ACCESS_EMAIL ?? '').toLowerCase();
   return raw.length > 0 ? raw : null;
 }
 
@@ -92,14 +100,22 @@ export function verifyConstantTimeStrings(a: string, b: string): boolean {
   return timingSafeEqual(digestA, digestB);
 }
 
-export function normalizeEmailInput(email?: unknown): string | null {
-  if (typeof email !== 'string') return null;
-  const trimmed = email.trim().toLowerCase();
-  if (!trimmed) return null;
-  if (trimmed.length > 160 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmed)) {
+/**
+ * Normaliza o identificador de acesso (aceita e-mail tradicional com @ ou domínio de acesso
+ * como "comercialagrovendedor.com.br").
+ */
+export function normalizeLoginIdentifier(input?: unknown): string | null {
+  if (typeof input !== 'string') return null;
+  const cleaned = stripInvisibleChars(input).toLowerCase();
+  if (!cleaned || cleaned.length > 160) return null;
+  if (!LOGIN_IDENTIFIER_REGEX.test(cleaned)) {
     return null;
   }
-  return trimmed;
+  return cleaned;
+}
+
+export function normalizeEmailInput(email?: unknown): string | null {
+  return normalizeLoginIdentifier(email);
 }
 
 export function claimInitialPasscode(
@@ -117,7 +133,12 @@ export function claimInitialPasscode(
     };
   }
 
-  if (typeof passcode !== 'string' || passcode.trim().length < MIN_PASSCODE_LENGTH) {
+  const cleanedPasscode =
+    typeof passcode === 'string'
+      ? passcode.replace(/[\u200B-\u200D\uFEFF]/g, '')
+      : '';
+
+  if (cleanedPasscode.trim().length < MIN_PASSCODE_LENGTH) {
     return {
       ok: false,
       status: 400,
@@ -125,21 +146,21 @@ export function claimInitialPasscode(
     };
   }
 
-  let normalizedEmail: string | null = null;
-  if (typeof emailInput === 'string' && emailInput.trim().length > 0) {
-    normalizedEmail = normalizeEmailInput(emailInput);
-    if (!normalizedEmail) {
+  let normalizedIdentifier: string | null = DEFAULT_AUTHORIZED_LOGIN_ID;
+  if (typeof emailInput === 'string' && stripInvisibleChars(emailInput).length > 0) {
+    normalizedIdentifier = normalizeLoginIdentifier(emailInput);
+    if (!normalizedIdentifier) {
       return {
         ok: false,
         status: 400,
-        message: 'Informe um endereço de e-mail válido.',
+        message: 'Informe um e-mail ou identificador de acesso válido.',
       };
     }
   }
 
-  store.claimedPasscodeHash = hashPasscode(passcode);
-  store.claimedEmail = normalizedEmail;
-  return { ok: true, email: normalizedEmail };
+  store.claimedPasscodeHash = hashPasscode(cleanedPasscode);
+  store.claimedEmail = normalizedIdentifier;
+  return { ok: true, email: normalizedIdentifier };
 }
 
 export function verifyLoginAttempt(
@@ -147,67 +168,83 @@ export function verifyLoginAttempt(
   store: AuthGateStore,
   passcode: unknown,
   emailInput?: unknown,
-): { ok: true; email: string | null } | { ok: false; status: number; message: string } {
+):
+  | { ok: true; email: string | null }
+  | { ok: false; status: number; message: string; isCredentialFailure: boolean } {
   const gateStatus = resolveAuthGateStatus(env, store);
   if (gateStatus.needsSetup) {
     return {
       ok: false,
       status: 409,
       message: 'Defina a senha de acesso inicial antes de entrar no painel.',
+      isCredentialFailure: false,
     };
   }
 
-  if (typeof passcode !== 'string' || passcode.length === 0 || passcode.length > 256) {
+  const cleanedPasscode =
+    typeof passcode === 'string'
+      ? passcode.replace(/[\u200B-\u200D\uFEFF]/g, '')
+      : '';
+
+  if (cleanedPasscode.length === 0 || cleanedPasscode.length > 256) {
     return {
       ok: false,
       status: 400,
       message: 'Informe a senha de acesso.',
+      isCredentialFailure: false,
     };
   }
 
-  let normalizedEmail: string | null = null;
-  if (typeof emailInput === 'string' && emailInput.trim().length > 0) {
-    normalizedEmail = normalizeEmailInput(emailInput);
-    if (!normalizedEmail) {
-      return {
-        ok: false,
-        status: 400,
-        message: 'Informe um endereço de e-mail válido.',
-      };
-    }
+  const rawIdentifier =
+    typeof emailInput === 'string' ? stripInvisibleChars(emailInput) : '';
+  if (!rawIdentifier) {
+    return {
+      ok: false,
+      status: 400,
+      message: 'Informe o e-mail de acesso.',
+      isCredentialFailure: false,
+    };
+  }
+
+  const normalizedIdentifier = normalizeLoginIdentifier(rawIdentifier);
+  if (!normalizedIdentifier) {
+    return {
+      ok: false,
+      status: 400,
+      message: 'Informe um e-mail ou login de acesso válido.',
+      isCredentialFailure: false,
+    };
   }
 
   const envPasscode = getEnvPasscode(env);
-  const allowedEmail = getEnvAllowedEmail(env);
-  const expectedEmail = allowedEmail ?? (!envPasscode ? store.claimedEmail : null);
-  if (
-    expectedEmail &&
-    (!normalizedEmail || !verifyConstantTimeStrings(normalizedEmail, expectedEmail))
-  ) {
-    return {
-      ok: false,
-      status: 401,
-      message: 'E-mail ou senha incorretos.',
-    };
-  }
+  const envAllowedEmail = getEnvAllowedEmail(env);
+  const expectedIdentifier = envPasscode
+    ? envAllowedEmail ?? DEFAULT_AUTHORIZED_LOGIN_ID
+    : store.claimedEmail ?? DEFAULT_AUTHORIZED_LOGIN_ID;
+
+  const identifierMatches = verifyConstantTimeStrings(
+    normalizedIdentifier,
+    expectedIdentifier,
+  );
 
   const passwordValid = envPasscode
-    ? verifyConstantTimeStrings(passcode, envPasscode)
+    ? verifyConstantTimeStrings(cleanedPasscode, envPasscode)
     : store.claimedPasscodeHash
-      ? verifyPasscodeHash(passcode, store.claimedPasscodeHash)
+      ? verifyPasscodeHash(cleanedPasscode, store.claimedPasscodeHash)
       : false;
 
-  if (!passwordValid) {
+  if (!identifierMatches || !passwordValid) {
     return {
       ok: false,
       status: 401,
       message: 'E-mail ou senha incorretos.',
+      isCredentialFailure: true,
     };
   }
 
   return {
     ok: true,
-    email: normalizedEmail ?? store.claimedEmail ?? allowedEmail,
+    email: expectedIdentifier,
   };
 }
 
@@ -383,7 +420,12 @@ export function extractRequestSessionToken(headers: {
 
 function isLoopbackHost(host: string): boolean {
   const bare = host.split(':')[0]?.toLowerCase() ?? '';
-  return bare === 'localhost' || bare === '127.0.0.1' || bare === '[::1]';
+  return (
+    bare === 'localhost' ||
+    bare === '127.0.0.1' ||
+    bare === '0.0.0.0' ||
+    bare === '[::1]'
+  );
 }
 
 function isCloudRunPreviewHost(host: string): boolean {
@@ -425,8 +467,12 @@ export function verifySameOriginMutation(headers: {
       const isProxiedPreviewMatch =
         hasCustomHeader &&
         parsedOrigin.protocol === 'https:' &&
-        Boolean(expectedHostRaw && isLoopbackHost(expectedHostRaw)) &&
-        isCloudRunPreviewHost(originHost);
+        isCloudRunPreviewHost(originHost) &&
+        Boolean(
+          (expectedHostRaw &&
+            (isLoopbackHost(expectedHostRaw) || isCloudRunPreviewHost(expectedHostRaw))) ||
+            (appUrlHost && isCloudRunPreviewHost(appUrlHost)),
+        );
 
       if (!isDirectMatch && !isAppUrlMatch && !isProxiedPreviewMatch) {
         return false;

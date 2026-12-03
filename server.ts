@@ -174,7 +174,6 @@ async function startServer() {
     );
 
     if (!claim.ok) {
-      recordFailedAttempt(authStore, clientKey);
       res.status(claim.status).json({
         code: claim.status === 409 ? 'ALREADY_CONFIGURED' : 'VALIDATION_ERROR',
         message: claim.message,
@@ -217,7 +216,9 @@ async function startServer() {
 
     const result = verifyLoginAttempt(process.env, authStore, passcode, email);
     if (!result.ok) {
-      recordFailedAttempt(authStore, clientKey);
+      if (result.isCredentialFailure) {
+        recordFailedAttempt(authStore, clientKey);
+      }
       res.status(result.status).json({
         code:
           result.status === 409

@@ -1,6 +1,7 @@
 import { useState, type FormEvent } from 'react';
 import { motion } from 'motion/react';
 import { AlertCircle, ArrowRight, Eye, EyeOff, Lock, ShieldCheck } from 'lucide-react';
+import GradientWaves from './GradientWaves';
 
 interface LoginViewProps {
   needsSetup: boolean;
@@ -18,6 +19,13 @@ interface LoginViewProps {
     passcode: string;
     remember: boolean;
   }) => Promise<void> | void;
+}
+
+const LOGIN_IDENTIFIER_REGEX =
+  /^[a-z0-9][a-z0-9._%+-]*(?:@[a-z0-9.-]+\.[a-z]{2,}|(?:\.[a-z0-9-]{2,})+)$/;
+
+function cleanIdentifierInput(value: string): string {
+  return value.replace(/[\u200B-\u200D\uFEFF\u00A0]/g, '').trim();
 }
 
 export function LoginView({
@@ -41,37 +49,47 @@ export function LoginView({
     e.preventDefault();
     setValidationError(null);
 
-    const trimmedEmail = email.trim();
-    if (trimmedEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmedEmail)) {
-      setValidationError('Informe um endereço de e-mail válido.');
+    const trimmedEmail = cleanIdentifierInput(email);
+    const cleanedPasscode = passcode.replace(/[\u200B-\u200D\uFEFF]/g, '');
+
+    if (!trimmedEmail) {
+      setValidationError('Informe o e-mail de acesso.');
       return;
     }
 
-    if (!passcode) {
+    if (
+      trimmedEmail.length > 160 ||
+      !LOGIN_IDENTIFIER_REGEX.test(trimmedEmail.toLowerCase())
+    ) {
+      setValidationError('Informe um e-mail ou identificador de acesso válido.');
+      return;
+    }
+
+    if (!cleanedPasscode) {
       setValidationError('Informe a senha de acesso.');
       return;
     }
 
     if (needsSetup) {
-      if (passcode.trim().length < 8) {
+      if (cleanedPasscode.trim().length < 8) {
         setValidationError('A senha deve ter pelo menos 8 caracteres.');
         return;
       }
-      if (passcode !== confirmPasscode) {
+      if (cleanedPasscode !== confirmPasscode.replace(/[\u200B-\u200D\uFEFF]/g, '')) {
         setValidationError('As senhas digitadas não coincidem.');
         return;
       }
       void onSetup({
-        email: trimmedEmail,
-        passcode,
+        email: trimmedEmail.toLowerCase(),
+        passcode: cleanedPasscode,
         remember,
       });
       return;
     }
 
     void onLogin({
-      email: trimmedEmail,
-      passcode,
+      email: trimmedEmail.toLowerCase(),
+      passcode: cleanedPasscode,
       remember,
     });
   };
@@ -79,12 +97,52 @@ export function LoginView({
   const activeError = validationError || errorMessage;
 
   return (
-    <div className="min-h-screen flex flex-col justify-center bg-[#FCFCFE] px-4 py-10 text-[#181B38]">
+    <div className="relative min-h-screen overflow-hidden flex flex-col justify-center bg-[#FCFCFE] px-4 py-10 text-[#181B38]">
+      <div
+        aria-hidden="true"
+        data-testid="login-waves-bg"
+        className="pointer-events-none fixed inset-0 z-0 overflow-hidden"
+      >
+        <GradientWaves
+          horizonColor="#242857"
+          waveColor="#74B42A"
+          crestColor="#DDF0C4"
+          backgroundColor="#FCFCFE"
+          lightMode={true}
+          speed={0.35}
+          amplitude={3.1}
+          waveScale={0.72}
+          waveRatio={0.9}
+          swell={32}
+          turbulence={18}
+          tilt={54}
+          zoom={1.05}
+          height={5.0}
+          fogDepth={20}
+          relief={1}
+          lightAngle={145}
+          sheen={0.08}
+          brightness={1.05}
+          opacity={0.86}
+          grain={0.06}
+          quality="low"
+          intro={true}
+          mouseInteraction={true}
+          parallaxStrength={0.45}
+          mouseStrength={0.55}
+          swellOnClick={true}
+          paused={false}
+          dpr={1.5}
+          className="h-full w-full"
+        />
+        <div className="pointer-events-none absolute inset-0 bg-[radial-gradient(ellipse_at_center,rgba(252,252,254,0.28)_0%,rgba(252,252,254,0.06)_52%,transparent_100%)]" />
+      </div>
+
       <motion.main
         initial={{ opacity: 0, y: 10 }}
         animate={{ opacity: 1, y: 0 }}
         transition={{ duration: 0.22, ease: [0.16, 1, 0.3, 1] }}
-        className="mx-auto w-full max-w-[420px] space-y-6"
+        className="relative z-10 mx-auto w-full max-w-[420px] space-y-6"
       >
         <div className="flex flex-col items-center text-center space-y-2.5">
           <div className="flex items-center gap-2.5">
@@ -120,7 +178,7 @@ export function LoginView({
 
         <section
           aria-labelledby="login-heading"
-          className="rounded-xl border border-slate-200/80 bg-white p-6 sm:p-7 shadow-[0_1px_3px_rgba(36,40,87,0.04)] space-y-5"
+          className="rounded-xl border border-slate-200/85 bg-white/95 backdrop-blur-md p-6 sm:p-7 shadow-[0_10px_32px_rgba(36,40,87,0.08)] space-y-5"
         >
           <div className="flex items-start gap-3">
             <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-[#242857]/[0.06] text-[#242857]">
@@ -173,16 +231,21 @@ export function LoginView({
               </label>
               <input
                 id="login-email"
-                type="email"
-                autoComplete="email"
+                type="text"
+                inputMode="email"
+                autoCapitalize="none"
+                autoCorrect="off"
+                spellCheck={false}
+                autoComplete="username"
                 value={email}
                 onChange={(e) => {
                   setEmail(e.target.value);
                   if (validationError) setValidationError(null);
                   if (errorMessage) onClearError?.();
                 }}
-                placeholder="comercial@agrovendedor.com.br"
+                placeholder="comercialagrovendedor@gmail.com"
                 disabled={isSubmitting}
+                required
                 className="h-10 w-full rounded-lg border border-slate-200 bg-[#FCFCFE] px-3 text-xs text-[#242857] placeholder:text-slate-400 focus:border-[#242857] focus:bg-white focus:outline-none transition-colors duration-150 disabled:opacity-60"
               />
             </div>
